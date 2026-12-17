@@ -1,0 +1,366 @@
+"""Snooker Guide desktop editor and live capture workflow."""
+
+import sys
+from math import cos, radians, sin
+from pathlib import Path
+
+import cv2
+import numpy as np
+from PySide6.QtCore import QEvent, Qt, QTimer
+from PySide6.QtGui import QImage, QShortcut
+from PySide6.QtWidgets import (
+    QApplication, QButtonGroup, QDialog, QFileDialog, QHBoxLayout,
+    QLabel, QMessageBox, QVBoxLayout, QWidget,
+)
+
+from .capture import Overlay, Region, snapshot
+from .model import Shot, demo
+from .paint import COLORS, icon, image_from_bgr
+from .selection import Selection
+from .table import find_table
+from .vision import detect, estimate_radius
+from .widgets import STYLE, Canvas, Stepper, Toggle, button, label, panel, row, rule
+
+
+class Editor(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("main")
+        self.setWindowTitle("Snooker Guide")
+        self.setWindowIcon(icon("logo"))
+        available = self.screen().availableGeometry()
+        self.resize(min(1190, available.width() - 24), min(738, available.height() - 65))
+        self.setAcceptDrops(True)
+        self.frame = self.crop = self.bounds = None
+        self.overlay = self.region = self.display = None
+        self.mode = "Practice table"
+        self.manual = False
+        self.estimate = None
+        self._build()
+        self.reset()
+
+    def _build(self):
+        column = QVBoxLayout(self)
+        column.setContentsMargins(26, 20, 26, 23)
+        column.setSpacing(19)
+        logo = QLabel()
+        logo.setPixmap(icon("logo").pixmap(38, 38))
+        self.practice = button("Practice table", self.show_demo, style="plain")
+        self.resume = button("Resume live", self.go_live)
+        self.resume.hide()
+        row(column, logo, label("Snooker Guide", "title"), None, self.practice, self.resume,
+            button("  Open image", self.open_image, "image"),
+            button("  Capture table", self.capture, "capture", "primary",
+                   "Hide the editor and select a table on this display."))
+        content = QHBoxLayout()
+        column.addLayout(content, 1)
+        content.setSpacing(17)
+        board, layout = panel(20)
+        content.addWidget(board, 1)
+        self.heading = label("", "heading")
+        self.count = label("", "sub")
+        self.reselect = button("  Set bounds", self.reframe, "capture", "plain")
+        row(layout, self.heading, self.count, None, self.reselect,
+            button(" Reset shot", self.reset, "reset", "plain"))
+        self.canvas = Canvas()
+        self.canvas.edited.connect(self.edited)
+        QShortcut("Left", self, activated=lambda: self.nudge(-0.05))
+        QShortcut("Right", self, activated=lambda: self.nudge(0.05))
+        QShortcut("Shift+Left", self, activated=lambda: self.nudge(-0.005))
+        QShortcut("Shift+Right", self, activated=lambda: self.nudge(0.005))
+        self.canvas.setToolTip("Left / right arrows adjust aim by 0.05°. Hold Shift for 0.005°.")
+        layout.addWidget(self.canvas, 1)
+        self.status = label("", "status")
+        self.source = label("", "sub")
+        row(layout, self.status, None, self.source)
+        layout.addSpacing(2)
+        layout.addWidget(rule())
+        layout.addSpacing(2)
+        row(layout, label("Click / drag", "key"), label("Aim", "sub"), None,
+            label("Shift + click", "key"), label("Place cue", "sub"), None,
+            label("Right-click", "key"), label("Add or remove ball", "sub"))
+
+        side, settings = panel()
+        side.setFixedWidth(281)
+        content.addWidget(side)
+        settings.setSpacing(14)
+        settings.addWidget(label("Guide settings", "heading"))
+        settings.addSpacing(2)
+        self.contacts = Stepper("chain depth", 4, 6)
+        self.bounces = Stepper("cushion rebounds", 1, 4)
+        self.radius = Stepper("ball radius", 0, 150, radius=True)
+        self.contacts.setToolTip("How many struck balls to follow. Zero shows just the cue line.")
+        self.bounces.setToolTip("Total cushion reflections along the entire shot.")
+        row(settings, label("Chain depth"), None, self.contacts)
+        row(settings, label("Rebounds"), None, self.bounces)
+        self.auto = button("Auto", self.auto_radius, style="plain")
+        self.auto.setToolTip("Estimate ball radius from the table and run detection again.")
+        row(settings, label("Radius"), self.auto, None, self.radius, gap=2)
+        self.radius.setToolTip("Adjust in source pixels. Changing radius runs detection again.")
+        self.marks = Toggle("Ball outlines", False)
+        self.numbers = Toggle("Number hits", True)
+        row(settings, label("Ball outlines"), None, self.marks)
+        row(settings, label("Number hits"), None, self.numbers)
+        settings.addStretch()
+        settings.addWidget(rule())
+        settings.addWidget(label("LIVE AIM", "caption"))
+        self.auto_line = button("Auto line", self.aim_help, style="choice")
+        self.pointer = button("Pointer", self.aim_help, style="choice")
+        group = QButtonGroup(self)
+        for choice in (self.auto_line, self.pointer):
+            choice.setCheckable(True)
+            group.addButton(choice)
+        self.auto_line.setChecked(True)
+        choices = row(settings, self.auto_line, self.pointer)
+        choices.setStretch(0, 1)
+        choices.setStretch(1, 1)
+        self.hint = label("", "sub")
+        self.hint.setWordWrap(True)
+        self.hint.setMinimumHeight(38)
+        settings.addWidget(self.hint)
+        self.aim_help()
+        settings.addStretch()
+        settings.addWidget(rule())
+        settings.addWidget(label("SHOT PATH", "caption"))
+        steps = QHBoxLayout()
+        steps.setSpacing(0)
+        for i, title in enumerate(["Cue", "1", "2", "3", "4", "5", "6"]):
+            if i:
+                steps.addStretch()
+            entry = label(title)
+            entry.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            entry.setFixedWidth(40 if i == 0 else 24)
+            entry.setStyleSheet(f"color: {COLORS[i]}; font-weight: 600; "
+                                f"border-top: 3px solid {COLORS[i]}; padding-top: 5px;")
+            steps.addWidget(entry)
+        settings.addLayout(steps)
+        self.marks.toggled.connect(self.refresh)
+        self.numbers.toggled.connect(self.refresh)
+        self.contacts.changed.connect(self.refresh)
+        self.bounces.changed.connect(self.refresh)
+        self.radius.changed.connect(self.reset)
+
+    def aim_help(self):
+        self.hint.setText("Follow the white line. If it disappears, aim toward the pointer."
+                          if self.auto_line.isChecked() else
+                          "Always aim from the cue ball toward the pointer on screen.")
+
+    def auto_radius(self):
+        self.estimate = estimate_radius(self.crop) if self.crop is not None else None
+        self.radius.set(round(self.estimate) if self.estimate else 0)
+
+    def radius_value(self):
+        if self.crop is None:
+            return None
+        if self.estimate and self.radius.value == round(self.estimate):
+            return self.estimate
+        return self.radius.value
+
+    def show_demo(self):
+        self.frame = self.bounds = self.crop = self.region = None
+        self.resume.hide()
+        self.mode = "Practice table"
+        self.radius.set(0)
+
+    def edited(self):
+        self.manual = True
+        if self.canvas.marks:
+            self.marks.setChecked(True)
+        self.refresh()
+
+    def nudge(self, degrees):
+        shot = self.canvas.shot
+        if shot.direction is not None:
+            angle = radians(degrees)
+            x, y = shot.direction
+            shot.direction = x*cos(angle) - y*sin(angle), x*sin(angle) + y*cos(angle)
+            self.edited()
+
+    def reset(self):
+        self.manual = False
+        if self.crop is None:
+            self.canvas.shot = demo()
+            self.canvas.image = QImage()
+        else:
+            result = detect(self.crop, self.radius_value())
+            self.canvas.shot = Shot.from_detection(self.crop.shape[1::-1], result)
+            self.canvas.image = image_from_bgr(self.crop)
+        self.refresh()
+
+    def refresh(self):
+        board = self.canvas
+        shot = board.shot
+        practice = self.crop is None
+        self.heading.setText(self.mode)
+        n_balls = len(shot.balls)
+        self.count.setText(f"  {n_balls} object ball{'s' if n_balls != 1 else ''}")
+        self.reselect.setVisible(self.frame is not None)
+        self.practice.setVisible(not practice)
+        self.radius.setEnabled(not practice)
+        self.auto.setEnabled(not practice)
+        if practice:
+            self.radius.display.setText("21 px")
+        board.marks = self.marks.isChecked()
+        board.numbers = self.numbers.isChecked()
+        board.path = shot.path(self.contacts.value, self.bounces.value)
+        if shot.cue is None:
+            status = "Click the cue ball to place it"
+        elif not board.path:
+            status = "Click on the table to aim"
+        else:
+            n = board.path[-1].stage
+            end = {"rail": "Cushion", "pocket": "Pocket", "ball": "Depth limit"}
+            status = f"{n} hit{'s' if n != 1 else ''} shown   /   {end[board.path[-1].kind]}"
+        self.status.setText(status)
+        if not shot.direction:
+            self.source.setText("Waiting for aim")
+        elif self.manual:
+            self.source.setText("Manual aim")
+        else:
+            self.source.setText("Sample shot" if practice else "White line detected")
+        board.update()
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls() and event.mimeData().urls()[0].isLocalFile():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        self.load(event.mimeData().urls()[0].toLocalFile())
+
+    def open_image(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Open table image", "",
+                                              "Images (*.png *.jpg *.jpeg *.webp *.bmp)")
+        if path:
+            self.load(path)
+
+    def load(self, path):
+        try:
+            frame = cv2.imdecode(np.fromfile(path, np.uint8), cv2.IMREAD_COLOR)
+            if frame is None or frame.shape[0] < 80 or frame.shape[1] < 160:
+                raise ValueError("Choose an image at least 160 by 80 pixels.")
+            bounds = find_table(frame)
+            if not bounds:
+                bounds = (0, 0, frame.shape[1], frame.shape[0])
+                chosen = Selection(self.screen(), frame, bounds, False)
+                if not chosen.exec():
+                    return
+                bounds = chosen.bounds
+            self.use_image(frame, bounds, "Image")
+        except (OSError, ValueError, cv2.error) as exc:
+            self.alert(f"Cannot read image. {exc}")
+
+    def use_image(self, frame, bounds, mode):
+        self.mode, self.frame, self.bounds = mode, frame, bounds
+        self.region = None
+        self.resume.hide()
+        x, y, right, bottom = bounds
+        self.crop = frame[y:bottom, x:right].copy()
+        self.auto_radius()
+
+    def reframe(self):
+        chosen = Selection(self.screen(), self.frame, self.bounds, False)
+        if chosen.exec():
+            self.use_image(self.frame, chosen.bounds, self.mode)
+
+    def alert(self, message):
+        QMessageBox.warning(self, "Snooker Guide", str(message))
+
+    def capture(self):
+        self.capture_screen = self.screen()
+        self.hide()
+        QTimer.singleShot(350, self.choose_region)
+
+    def choose_region(self):
+        try:
+            frame, monitor = snapshot(self.capture_screen)
+            chosen = Selection(self.capture_screen, frame, find_table(frame), True)
+            if chosen.exec() == QDialog.DialogCode.Accepted:
+                self.display = self.capture_screen
+                region = Region.create(monitor, self.display, chosen.bounds)
+                x, y, right, bottom = chosen.bounds
+                # Only the selected rectangle is retained after calibration.
+                crop = frame[y:bottom, x:right].copy()
+                self.mode, self.crop = "Screen capture", crop
+                self.frame = self.bounds = None
+                self.region = region
+                self.resume.show()
+                self.auto_radius()
+                if chosen.live:
+                    self.go_live()
+                    return
+        except Exception as exc:
+            self.show()
+            self.alert(exc)
+        self.show()
+        self.activateWindow()
+
+    def go_live(self):
+        if self.region is None or self.overlay:
+            return
+        self.showMinimized()
+        QTimer.singleShot(300, self.start_overlay)
+
+    def start_overlay(self):
+        if not self.isMinimized() or self.region is None or self.overlay:
+            return
+        try:
+            self.overlay = Overlay(self.display, self.region, self.radius_value(),
+                                   contacts=self.contacts.value, bounces=self.bounces.value,
+                                   marks=self.marks.isChecked(), numbers=self.numbers.isChecked(),
+                                   pointer=self.pointer.isChecked())
+            self.overlay.stopped.connect(self.freeze)
+            self.overlay.start()
+        except Exception as exc:
+            self.freeze()
+            self.alert(exc)
+
+    def freeze(self):
+        overlay, self.overlay = self.overlay, None
+        error = ""
+        if overlay:
+            overlay.stopped.disconnect(self.freeze)
+            overlay.stop()
+            error = overlay.reader.error
+            if overlay.current:
+                self.crop, self.canvas.shot, self.manual = overlay.current
+                self.canvas.image = image_from_bgr(self.crop)
+                self.mode = "Frozen frame"
+                self.refresh()
+            overlay.deleteLater()
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+        if error:
+            self.alert(error)
+
+    def changeEvent(self, event):
+        if (event.type() == QEvent.Type.WindowStateChange and self.overlay
+                and not self.isMinimized()):
+            self.freeze()
+        super().changeEvent(event)
+
+    def closeEvent(self, event):
+        if self.overlay:
+            self.overlay.stopped.disconnect(self.freeze)
+            self.overlay.stop()
+        super().closeEvent(event)
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.setStyle("Fusion")
+    app.setStyleSheet(STYLE)
+    editor = Editor()
+    if sys.argv[1:] == ["--self-test"]:
+        # Exercise bundled Qt plugins, NumPy and OpenCV without taking a screenshot.
+        frame = np.full((400, 800, 3), (40, 104, 34), np.uint8)
+        cv2.circle(frame, (640, 200), 14, (232, 232, 232), -1)
+        cv2.circle(frame, (300, 200), 14, (11, 17, 224), -1)
+        cv2.line(frame, (620, 200), (334, 200), (250, 250, 250), 3)
+        editor.use_image(frame, (0, 0, 800, 400), "Self-test")
+        ok = editor.canvas.path and editor.canvas.path[0].kind == "ball"
+        sys.exit(0 if ok and not editor.grab().isNull() else 1)
+    editor.show()
+    if len(sys.argv) == 2 and Path(sys.argv[1]).is_file():
+        editor.load(sys.argv[1])
+    sys.exit(app.exec())
