@@ -187,6 +187,34 @@ def _white_score(pixels: np.ndarray, inner: np.ndarray) -> float:
                  + (pixels.mean() - 210) / 180)
 
 
+def _placement_icon(frame: np.ndarray, center: Point, r: float) -> bool:
+    """Recognize a dark placement badge covering the middle of the white ball."""
+    x, y = center
+    top, left = max(0, round(y - 1.3 * r)), max(0, round(x - 1.3 * r))
+    patch = frame[top:round(y + 1.3 * r), left:round(x + 1.3 * r)]
+    dark = cv.inRange(patch, (0, 0, 0), (90, 90, 90))
+    dark[np.ptp(patch, axis=2) > 25] = 0
+    contours, _ = cv.findContours(dark, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return False
+    contour = max(contours, key=cv.contourArea)
+    x, y, w, h = cv.boundingRect(contour)
+    if (min(w, h) < 1.45 * r or max(w, h) > 2.2 * r or not 0.8 < w / h < 1.25
+            or cv.contourArea(contour) < 0.84 * (w - 1) * (h - 1)):
+        return False
+
+    # Look for a central white glyph and the two exposed pale slivers of
+    # cue ball. A round black eight ball with a number patch lacks both rims.
+    bright = patch.min(axis=2) > 145
+    glyph = bright[y + h // 5:y + 4 * h // 5, x + w // 5:x + 4 * w // 5]
+    cy, cx = np.where(glyph)
+    if not 0.03 < glyph.mean() < 0.65 or min(np.ptp(cx), np.ptp(cy)) < 0.4 * r:
+        return False
+    b, g, red = cv.split(patch.astype(np.int16))
+    rim = (bright & (b > g + 2) & (red >= g))[y + h // 4:y + 3 * h // 4]
+    return min(rim[:, :x].sum(), rim[:, x + w:].sum()) >= 0.25 * r
+
+
 def _warning_marker(frame: np.ndarray, cue: Point, aim: Point,
                     balls: list[Point], r: float) -> Point | None:
     """Identify a red contact preview only when the white guide enters its face."""
@@ -314,8 +342,23 @@ def detect(frame: np.ndarray, radius: float | None = None, *,
             for x, y in whites:
                 cv.circle(white, (round(x), round(y)), round(1.52 * r), 0, -1)
     direction = _aim_line(white, cue, r, marker)
-    if axis is not None and (direction is None or dist(axis, direction) > 0.1):
-        direction = axis
+    if axis is not None:
+        mx, my = b if cue == a else a
+        # A bank's projected line can end several pixels off center. When the
+        # stick confirms polarity, use the two visible centers at a cushion.
+        at_rail = min(mx, my, w - mx, h - my) < 1.4 * r
+        if at_rail or direction is None or dist(axis, direction) > 0.1:
+            direction = axis
+    if len(whites) == 1 and direction is not None:
+        # During placement, the only unobstructed white may be the projected
+        # destination. Require both a connecting line and a shaft behind the icon.
+        for point in balls:
+            if not _placement_icon(frame, point, r):
+                continue
+            forward = _aim_line(white, point, r, cue)
+            if forward is not None and _shaft_length(frame, point, forward, r) >= 1.4:
+                balls.remove(point)
+                return Detection(point, balls, r, forward, (point, cue))
     warning = None
     if len(whites) == 1 and direction is None:
         direction = _shaft_aim(frame, cue, r)
@@ -326,10 +369,10 @@ def detect(frame: np.ndarray, radius: float | None = None, *,
     return Detection(cue, balls, r, direction, tuple(whites), warning)
 
 
-def estimate_radius(frame: np.ndarray) -> float:
+def estimate_radius(frame: np.ndarray, *, tilted: bool = False) -> float:
     """Try common table proportions once during calibration, largest balls first."""
     h, w = frame.shape[:2]
-    default = h / 28.5
+    default = h / (29.6 if tilted else 28.5)
     felt = np.median(frame[::12, ::12], axis=(0, 1))
     angles = np.arange(24) * pi / 12
     ring = np.column_stack((np.cos(angles), np.sin(angles)))

@@ -15,19 +15,24 @@ class Shot:
     balls: list[Point]
     direction: Point | None = None
     warning: Point | None = None
+    marker: Point | None = None
 
     @classmethod
     def from_detection(cls, size: tuple[int, int], result: Detection) -> "Shot":
+        marker = None
+        if len(result.whites) == 2 and result.cue in result.whites and result.direction:
+            a, b = result.whites
+            marker = b if result.cue == a else a
         return cls(size, result.radius, result.cue, list(result.balls), result.direction,
-                   result.warning)
+                   result.warning, marker)
 
     def aim(self, at: Point) -> None:
-        self.warning = None
+        self.warning = self.marker = None
         if self.cue is not None and dist(self.cue, at) > 1:
             self.direction = at[0] - self.cue[0], at[1] - self.cue[1]
 
     def edit(self, at: Point, *, cue: bool) -> None:
-        self.warning = None
+        self.warning = self.marker = None
         nearest = min(self.balls, key=lambda p: dist(at, p), default=None)
         if nearest is not None and dist(at, nearest) <= self.radius * 1.3:
             self.balls.remove(nearest)
@@ -44,7 +49,8 @@ class Shot:
         if self.cue is None or self.direction is None:
             return []
         return trace((0, 0, *self.size), self.radius, self.cue, self.balls,
-                     self.direction, contacts, bounces, rail_response=rail_response)
+                     self.direction, contacts, bounces, rail_response=rail_response,
+                     preview=self.marker or self.warning)
 
 
 def demo() -> Shot:

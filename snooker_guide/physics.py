@@ -50,6 +50,7 @@ def _first_contact(
     remaining: dict[int, Point],
     diameter: float,
     limit: float,
+    clear_to: float,
 ) -> tuple[float, int | None]:
     """Cast the center ray against object balls expanded by the moving radius."""
     dx, dy = unit
@@ -62,6 +63,10 @@ def _first_contact(
         offset = abs(vx * dy - vy * dx)
         if offset >= diameter * (1 - 1e-12):
             continue  # Exact tangency transfers no momentum
+        # A clear preview past the ball is stronger evidence than a grazing
+        # overlap within the center detector's error (about 2 px at 1080p).
+        if offset > 0.95 * diameter and along + diameter / 2 < clear_to:
+            continue
         # In a tight rack, detected circles can already overlap by a few pixels.
         distance = max(0.0, along - sqrt(diameter**2 - offset**2))
         if distance < nearest or (distance == nearest and offset < best_offset):
@@ -79,6 +84,7 @@ def trace(
     max_bounces: int = 1,
     *,
     rail_response: float = 1.0,
+    preview: Point | None = None,
 ) -> list[Segment]:
     """Follow the transferred shot from the cue through successive object balls.
 
@@ -91,6 +97,7 @@ def trace(
     normal. Simultaneous hits favor the most central one, then input order.
     At each cushion, rail_response (0, 1] scales the reflected normal component
     relative to the tangential one. The default gives a mirror reflection.
+    A visible cue preview can disambiguate a near tangent on the first ray.
     This is a guide, ignoring secondary motion, power, friction, spin and jaws.
     """
     left, top, right, bottom = bounds
@@ -114,11 +121,17 @@ def trace(
     dx, dy = direction[0] / speed, direction[1] / speed
     remaining = {i: clamp(p) for i, p in enumerate(balls) if on_table(p)}
     start = clamp(cue)
+    clear_to = 0.0
+    if preview is not None:
+        vx, vy = preview[0] - start[0], preview[1] - start[1]
+        if abs(vx * dy - vy * dx) < 0.35 * radius:
+            clear_to = vx * dx + vy * dy
     stage = bounces = 0
     path = []
     while True:
         limit, vertical = _rail(start, (dx, dy), box)
-        distance, target = _first_contact(start, (dx, dy), remaining, 2 * radius, limit)
+        distance, target = _first_contact(start, (dx, dy), remaining, 2 * radius, limit, clear_to)
+        clear_to = 0.0
         end = clamp((start[0] + distance * dx, start[1] + distance * dy))
         if target is not None:
             path.append(Segment(start, end, stage, "ball", target))

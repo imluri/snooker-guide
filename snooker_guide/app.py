@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
 
 from . import __version__
 from .capture import Overlay, Region, snapshot
-from .corners import find_corners
+from .corners import auto_corners, tilted_pool
 from .model import Shot, demo
 from .paint import COLORS, icon, image_from_bgr
 from .projection import TableView
@@ -151,12 +151,15 @@ class Editor(QWidget):
         self.radius.changed.connect(self.reset)
 
     def aim_help(self):
-        self.hint.setText("Follow the line or cue stick. Use the pointer if both are unclear."
+        self.hint.setText("Follow the line or stick. Hold aim over off-table controls."
                           if self.auto_line.isChecked() else
                           "Always aim from the cue ball toward the pointer on screen.")
 
     def auto_radius(self):
-        self.estimate = estimate_radius(self.crop) if self.crop is not None else None
+        self.estimate = None
+        if self.crop is not None:
+            quad = self.region.view.quad if self.region is not None else self.quad
+            self.estimate = estimate_radius(self.crop, tilted=tilted_pool(quad))
         self.radius.set(round(self.estimate) if self.estimate else 0)
 
     def radius_value(self):
@@ -185,7 +188,7 @@ class Editor(QWidget):
     def nudge(self, degrees):
         shot = self.canvas.shot
         if shot.direction is not None:
-            shot.warning = None
+            shot.warning = shot.marker = None
             angle = radians(degrees)
             x, y = shot.direction
             shot.direction = x*cos(angle) - y*sin(angle), x*sin(angle) + y*cos(angle)
@@ -272,7 +275,7 @@ class Editor(QWidget):
             self.alert(f"Cannot read image. {exc}")
 
     def use_image(self, frame, bounds, mode, corners=None):
-        self.quad = corners or find_corners(frame, bounds)
+        self.quad = corners or auto_corners(frame, bounds)
         view = TableView(self.quad)
         self.mode, self.frame, self.bounds = mode, frame, bounds
         self.region = None
@@ -372,6 +375,8 @@ class Editor(QWidget):
 
 
 def main():
+    # Avoid waking a pool of workers for each small live detection pass.
+    cv2.setNumThreads(1)
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
     app.setStyleSheet(STYLE)

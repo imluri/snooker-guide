@@ -3,7 +3,7 @@
 import ctypes
 import sys
 from ctypes import wintypes
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from time import monotonic
 
 import cv2
@@ -16,7 +16,7 @@ from PySide6.QtWidgets import QWidget
 from .model import Shot
 from .paint import CENTER, MINT, WARNING, guides
 from .projection import Box, TableView, rectangle
-from .tracking import CueTracker
+from .tracking import CueTracker, LiveAim
 
 HOTKEY_ID = 307
 WM_HOTKEY = 0x0312
@@ -91,7 +91,7 @@ class Reader(QThread):
                     frame = self.region.view.rectify(crop)
                     result = self.tracker.read(frame, self.radius)
                     shot = Shot.from_detection(frame.shape[1::-1], result)
-                    self.latest = (frame, shot)
+                    self.latest = (frame, shot, start)
                     self.msleep(max(1, round(1000 * (start + 1/24 - monotonic()))))
         except Exception as exc:
             self.error = str(exc) or "Screen capture stopped."
@@ -116,6 +116,7 @@ class Overlay(QWidget):
         self.rail_response = rail_response
         self.marks, self.numbers, self.pointer = marks, numbers, pointer
         self.reader = Reader(region, radius, anchor)
+        self.aim = LiveAim()
         self.reader.finished.connect(self.stopped)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.update)
@@ -160,18 +161,21 @@ class Overlay(QWidget):
         status = "Finding cue ball"
         result = self.reader.latest
         if result:
-            frame, original = result
-            shot = replace(original)
+            frame, original, captured = result
+            point = QPointF(self.mapFromGlobal(QCursor.pos()))
+            shot, source = self.aim.resolve(
+                original, self.region.table_point(point), pointer=self.pointer,
+                captured=captured, now=monotonic(),
+            )
             if shot.cue:
-                if self.pointer or shot.direction is None:
-                    shot.direction = None
-                    point = QPointF(self.mapFromGlobal(QCursor.pos()))
-                    shot.aim(self.region.table_point(point))
-                    status = "Pointer aim"
-                else:
-                    status = "Red marker" if shot.warning is not None else "Aim locked"
+                status = {
+                    "auto": "Red marker" if shot.warning is not None else "Aim locked",
+                    "held": "Aim held",
+                    "pointer": "Pointer aim",
+                    "waiting": "Waiting for aim",
+                }[source]
                 status += f"    {len(shot.balls)} objects"
-            self.current = frame, shot, self.pointer or original.direction is None
+            self.current = frame, shot, source == "pointer"
             p.save()
             self.region.apply(p)
             path = shot.path(self.contacts, self.bounces, self.rail_response)

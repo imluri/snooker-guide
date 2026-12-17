@@ -1,10 +1,11 @@
-"""Use stationary white-ball positions as evidence while the player aims."""
+"""Track the cue and distinguish live aim from off-table cursor movement."""
 
 from dataclasses import replace
 from math import dist
 
 import numpy as np
 
+from .model import Shot
 from .physics import Point
 from .vision import Detection, detect
 
@@ -46,3 +47,99 @@ class CueTracker:
             self.preferred = current.cue
         self.previous = whites
         return current
+
+
+def _same_layout(previous: Shot, current: Shot) -> bool:
+    """Compare with a fixed reference so slow motion cannot accumulate as jitter."""
+    r = previous.radius
+    if (previous.size != current.size or previous.radius != current.radius
+            or previous.cue is None or current.cue is None
+            or dist(previous.cue, current.cue) > 0.24 * r
+            or len(previous.balls) != len(current.balls)):
+        return False
+    # Detection order reflects edge strength, which varies between frames.
+    return all(any(dist(p, q) <= 0.3 * r for q in current.balls) for p in previous.balls)
+
+
+class LiveAim:
+    """Choose a live direction without following the cursor onto the power bar."""
+
+    HOLD_SECONDS = 8.0
+    MAX_FRAME_AGE = 0.75
+    SETTLE_SECONDS = 0.2
+
+    def __init__(self):
+        self.reference: Shot | None = None
+        self.locked: Shot | None = None
+        self.marker_locked = False
+        self.locked_at = self.settle_at = 0.0
+
+    def resolve(self, shot: Shot, cursor: Point, *, pointer: bool,
+                captured: float, now: float) -> tuple[Shot, str]:
+        """Use rectified table coordinates and monotonic capture/paint timestamps.
+
+        The same capture can be painted multiple times. Never extend a lock
+        using a repaint, an inferred direction, or a manual cursor position.
+        """
+        if pointer or shot.cue is None or now - captured > self.MAX_FRAME_AGE:
+            self.reference = self.locked = None
+            self.settle_at = 0.0
+            if shot.cue is None:
+                # A lone white marker can outlast the cue for a few frames.
+                self.settle_at = captured + self.SETTLE_SECONDS
+                return replace(shot, direction=None, warning=None, marker=None), "missing"
+            if pointer:
+                return self._manual(shot, cursor)
+            return replace(shot, direction=None, warning=None, marker=None), "waiting"
+
+        if now - self.locked_at > self.HOLD_SECONDS:
+            self.locked = None
+        width, height = shot.size
+        on_table = 0 <= cursor[0] < width and 0 <= cursor[1] < height
+        marker_seen = shot.marker is not None or shot.warning is not None
+
+        # A red contact preview can briefly be classified as a physical ball
+        # when the projected line fades. Remove only that exact extra center
+        # if the rest of the locked layout is unchanged.
+        inferred_marker = False
+        if (self.locked and self.locked.warning and shot.warning is None
+                and (shot.direction is None or dist(shot.direction, self.locked.direction) < 0.12)
+                and len(shot.balls) == len(self.locked.balls) + 1):
+            balls = [p for p in shot.balls if dist(p, self.locked.warning) > 0.3 * shot.radius]
+            candidate = replace(shot, balls=balls, warning=self.locked.warning)
+            if _same_layout(self.locked, candidate):
+                shot = candidate
+                inferred_marker = True
+
+        if self.reference is None:
+            self.reference = shot
+        elif not _same_layout(self.reference, shot):
+            self.reference = shot
+            self.locked = None
+            # A moving cue or a leftover marker may look like a fresh aim
+            # during the shot. Wait for the new layout to settle.
+            self.settle_at = captured + self.SETTLE_SECONDS
+
+        if captured < self.settle_at and not on_table:
+            return replace(shot, direction=None, warning=None, marker=None), "waiting"
+        # A retracting shaft can give a slightly different angle once the
+        # contact marker vanishes. Keep the more precise marker-backed aim
+        # off the table until a fresh marker appears or the lock expires.
+        prefer_lock = self.locked is not None and self.marker_locked and not marker_seen
+        if shot.direction is not None and (on_table or not prefer_lock):
+            if captured >= self.settle_at and not inferred_marker:
+                self.locked, self.locked_at = shot, captured
+                self.marker_locked = marker_seen
+            return shot, "auto"
+        if on_table:
+            return self._manual(shot, cursor)
+        if self.locked is not None:
+            return replace(shot, direction=self.locked.direction, warning=self.locked.warning,
+                           marker=self.locked.marker), "held"
+        return shot, "waiting"
+
+    @staticmethod
+    def _manual(shot: Shot, cursor: Point) -> tuple[Shot, str]:
+        result = replace(shot, direction=None)
+        result.aim(cursor)
+        return result, "pointer"

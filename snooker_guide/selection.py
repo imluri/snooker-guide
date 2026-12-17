@@ -7,7 +7,7 @@ from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QPolygonF
 from PySide6.QtWidgets import QDialog, QFrame, QHBoxLayout, QLabel, QPushButton
 
-from .corners import find_corners
+from .corners import auto_corners
 from .paint import MINT, fit, image_from_bgr
 from .projection import Box, Quad, rectangle, valid
 
@@ -23,7 +23,7 @@ class Selection(QDialog):
         self.image = image_from_bgr(frame)
         self.size_px = frame.shape[1::-1]
         self.bounds = initial
-        self.corners = corners or (find_corners(frame, initial) if initial else None)
+        self.corners = corners or (auto_corners(frame, initial) if initial else None)
         self.handle = None
         self.live = False
         self.origin = None
@@ -61,7 +61,7 @@ class Selection(QDialog):
 
     def refresh(self):
         ok = self.valid()
-        self.prompt.setText("Drag corners to the inner cushions" if ok
+        self.prompt.setText("Check the cushion boundaries" if ok
                             else "Drag a box along the inner cushions")
         for button in self.buttons[1:]:
             button.setEnabled(ok)

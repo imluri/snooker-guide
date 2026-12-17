@@ -92,3 +92,33 @@ def find_corners(frame: np.ndarray, bounds: tuple[int, int, int, int]) -> Corner
     if any(not (0 <= x <= w and 0 <= y <= h) for x, y in corners):
         return rect
     return corners
+
+
+def tilted_pool(quad: Corners) -> bool:
+    """Match the nearly level, centered perspective of the tested pool camera."""
+    tl, tr, br, bl = quad
+    top, bottom = tr[0] - tl[0], br[0] - bl[0]
+    height = bl[1] - tl[1]
+    return (height > 0 and top > 0 and 1.96 <= (top + bottom) / (2 * height) <= 2.08
+            and 1.02 <= bottom / top <= 1.04
+            and max(abs(tl[1] - tr[1]), abs(bl[1] - br[1])) < height * 0.005
+            and abs((tl[0] - bl[0]) - (br[0] - tr[0])) < height * 0.012)
+
+
+def auto_corners(frame: np.ndarray, bounds: tuple[int, int, int, int]) -> Corners:
+    """Suggest the playing plane, including the visible part of balls at a rail."""
+    lip = find_corners(frame, bounds)
+    if not tilted_pool(lip):
+        return lip
+    # On this raised table the center at contact projects just inside the lip,
+    # about 0.1 radii at the ends and 0.55 radii at the sides. Extend the
+    # selection so the physics boundary is one radius beyond those centers.
+    # Show it in the picker before capture. Never expand a manual selection.
+    unit = np.float32([(0, 0), (1, 0), (1, 1), (0, 1)])
+    project = cv.getPerspectiveTransform(unit, np.float32(lip))
+    expanded = unit + (2 * unit - 1) * 0.0155
+    points = cv.perspectiveTransform(expanded[None], project)[0]
+    h, w = frame.shape[:2]
+    if any(not (0 <= x <= w and 0 <= y <= h) for x, y in points):
+        return lip
+    return tuple((float(x), float(y)) for x, y in points)
