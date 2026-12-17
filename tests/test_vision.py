@@ -105,6 +105,15 @@ def test_blue_cloth_and_obstructed_capture():
     assert result.cue is None and result.balls == []
 
 
+def test_clipped_rail_ball_keeps_its_center():
+    frame = table()
+    cv.circle(frame, (9, 198), 14, (205, 13, 112), -1, cv.LINE_AA)
+    cv.circle(frame, (15, 198), 5, (228, 225, 235), -1, cv.LINE_AA)
+    result = detect(frame)
+    assert len(result.balls) == 1
+    assert result.balls[0] == pytest.approx((9, 198), abs=1.5)
+
+
 @pytest.mark.parametrize("proportion", [28.5, 44.5, 68])
 def test_estimate_radius_on_a_sparse_table(proportion):
     frame = table()

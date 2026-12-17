@@ -14,10 +14,10 @@ from PySide6.QtGui import QColor, QCursor, QPainter
 from PySide6.QtWidgets import QWidget
 
 from .model import Shot
-from .paint import CENTER, MINT, guides
-from .vision import detect
+from .paint import CENTER, MINT, WARNING, guides
+from .projection import Box, TableView, rectangle
+from .tracking import CueTracker
 
-Box = tuple[int, int, int, int]
 HOTKEY_ID = 307
 WM_HOTKEY = 0x0312
 WDA_EXCLUDEFROMCAPTURE = 0x11
@@ -29,15 +29,33 @@ class Region:
 
     box: Box
     rect: QRectF
+    view: TableView
 
     @classmethod
-    def create(cls, monitor: dict, screen, bounds: Box) -> "Region":
+    def create(cls, monitor: dict, screen, bounds: Box, view: TableView | None = None) -> "Region":
+        view = view or TableView(rectangle(bounds))
+        bounds = view.bounds
         x0, y0, x1, y1 = bounds
         sx = screen.geometry().width() / monitor["width"]
         sy = screen.geometry().height() / monitor["height"]
         left, top = monitor["left"], monitor["top"]
         return cls((left + x0, top + y0, left + x1, top + y1),
-                   QRectF(x0 * sx, y0 * sy, (x1 - x0) * sx, (y1 - y0) * sy))
+                   QRectF(x0 * sx, y0 * sy, (x1 - x0) * sx, (y1 - y0) * sy), view)
+
+    def scales(self):
+        x0, y0, x1, y1 = self.box
+        return self.rect.width() / (x1-x0), self.rect.height() / (y1-y0)
+
+    def table_point(self, pos: QPointF):
+        sx, sy = self.scales()
+        local = pos - self.rect.topLeft()
+        pt = self.view.to_pointer.map(QPointF(local.x() / sx, local.y() / sy))
+        return pt.x(), pt.y()
+
+    def apply(self, painter: QPainter):
+        painter.translate(self.rect.topLeft())
+        painter.scale(*self.scales())
+        painter.setWorldTransform(self.view.to_screen, True)
 
 
 def grab(camera: MSS, box: Box | dict) -> np.ndarray:
@@ -57,9 +75,10 @@ def snapshot(screen) -> tuple[np.ndarray, dict]:
 class Reader(QThread):
     """Keep only the last result so a slow painter never builds a frame queue."""
 
-    def __init__(self, box: Box, radius: float | None):
+    def __init__(self, region: Region, radius: float | None, anchor=None):
         super().__init__()
-        self.box, self.radius = box, radius
+        self.region, self.radius = region, radius
+        self.tracker = CueTracker(anchor)
         self.latest = None
         self.error = ""
 
@@ -68,8 +87,10 @@ class Reader(QThread):
             with MSS() as camera:
                 while not self.isInterruptionRequested():
                     start = monotonic()
-                    frame = grab(camera, self.box)
-                    shot = Shot.from_detection(frame.shape[1::-1], detect(frame, self.radius))
+                    crop = grab(camera, self.region.box)
+                    frame = self.region.view.rectify(crop)
+                    result = self.tracker.read(frame, self.radius)
+                    shot = Shot.from_detection(frame.shape[1::-1], result)
                     self.latest = (frame, shot)
                     self.msleep(max(1, round(1000 * (start + 1/24 - monotonic()))))
         except Exception as exc:
@@ -80,7 +101,8 @@ class Overlay(QWidget):
     stopped = Signal()
 
     def __init__(self, screen, region: Region, radius: float | None, *,
-                 contacts: int, bounces: int, marks: bool, numbers: bool, pointer: bool):
+                 contacts: int, bounces: int, marks: bool, numbers: bool, pointer: bool,
+                 anchor=None):
         flags = Qt.WindowType
         super().__init__(None, flags.Tool | flags.FramelessWindowHint |
                          flags.WindowStaysOnTopHint | flags.WindowTransparentForInput |
@@ -92,7 +114,7 @@ class Overlay(QWidget):
         self.region = region
         self.contacts, self.bounces = contacts, bounces
         self.marks, self.numbers, self.pointer = marks, numbers, pointer
-        self.reader = Reader(region.box, radius)
+        self.reader = Reader(region, radius, anchor)
         self.reader.finished.connect(self.stopped)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.update)
@@ -139,27 +161,24 @@ class Overlay(QWidget):
         if result:
             frame, original = result
             shot = replace(original)
-            rect = self.region.rect
-            sx, sy = rect.width() / shot.size[0], rect.height() / shot.size[1]
             if shot.cue:
                 if self.pointer or shot.direction is None:
                     shot.direction = None
-                    point = QPointF(self.mapFromGlobal(QCursor.pos())) - rect.topLeft()
-                    shot.aim((point.x() / sx, point.y() / sy))
+                    point = QPointF(self.mapFromGlobal(QCursor.pos()))
+                    shot.aim(self.region.table_point(point))
                     status = "Pointer aim"
                 else:
-                    status = "Line locked"
+                    status = "Red marker" if shot.warning is not None else "Line locked"
                 status += f"    {len(shot.balls)} objects"
             self.current = frame, shot, self.pointer or original.direction is None
             p.save()
-            p.translate(rect.topLeft())
-            p.scale(sx, sy)
+            self.region.apply(p)
             guides(p, shot, shot.path(self.contacts, self.bounces), self.marks, self.numbers)
             p.restore()
         pill = QRectF((self.width() - 384) / 2, 12, 384, 32)
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QColor(9, 18, 24, 228))
         p.drawRoundedRect(pill, 16, 16)
-        p.setPen(QColor(MINT))
+        p.setPen(QColor(WARNING if result and shot.warning is not None else MINT))
         p.drawText(pill, CENTER, f"LIVE     {status}     ·     F8  Freeze & exit")
         p.end()

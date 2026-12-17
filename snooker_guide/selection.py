@@ -1,16 +1,20 @@
 """Choose the inner edges of the cushions on a single frozen screen or image."""
 
+from math import dist
+
 import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QPainter, QPen
+from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QPolygonF
 from PySide6.QtWidgets import QDialog, QFrame, QHBoxLayout, QLabel, QPushButton
 
-from .capture import Box
+from .corners import find_corners
 from .paint import MINT, fit, image_from_bgr
+from .projection import Box, Quad, rectangle, valid
 
 
 class Selection(QDialog):
-    def __init__(self, screen, frame: np.ndarray, initial: Box | None, capture: bool):
+    def __init__(self, screen, frame: np.ndarray, initial: Box | None, capture: bool,
+                 corners: Quad | None = None):
         super().__init__(None, Qt.WindowType.FramelessWindowHint |
                          Qt.WindowType.WindowStaysOnTopHint)
         self.setScreen(screen)
@@ -19,6 +23,8 @@ class Selection(QDialog):
         self.image = image_from_bgr(frame)
         self.size_px = frame.shape[1::-1]
         self.bounds = initial
+        self.corners = corners or (find_corners(frame, initial) if initial else None)
+        self.handle = None
         self.live = False
         self.origin = None
         self.capture = capture
@@ -55,7 +61,7 @@ class Selection(QDialog):
 
     def refresh(self):
         ok = self.valid()
-        self.prompt.setText("Check inner cushions or drag to redraw" if ok
+        self.prompt.setText("Drag corners to the inner cushions" if ok
                             else "Drag a box along the inner cushions")
         for button in self.buttons[1:]:
             button.setEnabled(ok)
@@ -64,10 +70,7 @@ class Selection(QDialog):
         self.update()
 
     def valid(self) -> bool:
-        if not self.bounds:
-            return False
-        x, y, right, bottom = self.bounds
-        return right - x >= 160 and bottom - y >= 80
+        return bool(self.bounds and valid(self.corners or rectangle(self.bounds)))
 
     def start_live(self):
         self.live = True
@@ -94,31 +97,49 @@ class Selection(QDialog):
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
             self.origin = self.frame_point(event.position())
+            if self.corners:
+                for i, corner in enumerate(self.corners):
+                    if dist(self.origin, corner) * self.target().width() / self.size_px[0] < 18:
+                        self.handle = i
+                        break
 
     def mouseMoveEvent(self, event):
         if self.origin is not None:
             a, b = self.origin
             x, y = self.frame_point(event.position())
-            self.bounds = min(a, x), min(b, y), max(a, x), max(b, y)
+            if self.handle is not None:
+                pts = list(self.corners)
+                pts[self.handle] = (x, y)
+                self.corners = tuple(pts)
+            else:
+                self.bounds = min(a, x), min(b, y), max(a, x), max(b, y)
+                self.corners = rectangle(self.bounds)
             self.refresh()
 
     def mouseReleaseEvent(self, event):
         self.origin = None
+        self.handle = None
 
     def paintEvent(self, event):
         p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.fillRect(self.rect(), QColor("#070d12"))
         t = self.target()
         p.drawImage(t, self.image)
         p.fillRect(t, QColor(0, 6, 10, 155))
-        if self.bounds:
-            x, y, right, bottom = self.bounds
-            src = QRectF(x, y, right-x, bottom-y)
+        if self.corners:
             scale = t.width() / self.size_px[0]
-            rect = QRectF(t.x() + x*scale, t.y() + y*scale, src.width()*scale, src.height()*scale)
-            p.drawImage(rect, self.image, src)
-            p.setPen(QPen(QColor(MINT), 2))
-            p.drawRect(rect)
-            for pt in (rect.topLeft(), rect.topRight(), rect.bottomLeft(), rect.bottomRight()):
-                p.fillRect(QRectF(pt.x()-4, pt.y()-4, 8, 8), QColor(MINT))
+            polygon = QPolygonF([t.topLeft() + QPointF(x*scale, y*scale)
+                                 for x, y in self.corners])
+            path = QPainterPath()
+            path.addPolygon(polygon)
+            p.save()
+            p.setClipPath(path)
+            p.drawImage(t, self.image)
+            p.restore()
+            p.setPen(QPen(QColor(MINT if self.valid() else "#ff9168"), 2))
+            p.drawPolygon(polygon)
+            p.setBrush(QColor("#0c1117"))
+            for pt in polygon:
+                p.drawEllipse(pt, 7, 7)
         p.end()

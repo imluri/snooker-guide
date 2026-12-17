@@ -13,6 +13,7 @@ from .physics import Point, Segment
 
 COLORS = ("#f5fbff", "#61ffca", "#ffd565", "#83caff", "#f9a1eb", "#ff9b72", "#c5acff")
 MINT = COLORS[1]
+WARNING = "#ff9178"
 NONE = Qt.PenStyle.NoPen
 CLEAR = Qt.BrushStyle.NoBrush
 CENTER = Qt.AlignmentFlag.AlignCenter
@@ -181,6 +182,11 @@ def guides(p: QPainter, shot: Shot, path: list[Segment], marks: bool, numbers: b
         p.setPen(QPen(color, unit * 1.35))
         size = r if seg.kind == "ball" else 3 * unit
         p.drawEllipse(b, size, size)
+
+    if shot.warning is not None:
+        p.setBrush(CLEAR)
+        p.setPen(QPen(QColor(WARNING), 1.85 * unit, Qt.PenStyle.DashLine))
+        p.drawEllipse(QPointF(*shot.warning), r, r)
 
     # Paint markers last so they stay legible on an opening break.
     font = QFont("Segoe UI")

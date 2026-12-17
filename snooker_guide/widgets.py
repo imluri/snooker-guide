@@ -144,6 +144,7 @@ class Stepper(QWidget):
 
 class Canvas(QWidget):
     edited = Signal()
+    cue_placed = Signal()
 
     def __init__(self):
         super().__init__()
@@ -192,6 +193,7 @@ class Canvas(QWidget):
         elif not drag and (event.modifiers() & Qt.KeyboardModifier.ShiftModifier
                            or self.shot.cue is None):
             self.shot.edit(at, cue=True)
+            self.cue_placed.emit()
         else:
             self.shot.aim(at)
         self.edited.emit()

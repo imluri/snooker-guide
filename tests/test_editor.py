@@ -7,7 +7,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import cv2
 import numpy as np
 import pytest
-from PySide6.QtCore import QRect, QRectF, Qt
+from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
@@ -94,3 +94,31 @@ def test_selection_keys(app, key, live):
     assert dialog.valid()
     QTest.keyClick(dialog, key)
     assert dialog.result() == 1 and dialog.live == live
+
+
+def test_adjust_only_one_corner(app):
+    dialog = Selection(app.primaryScreen(), sample(), (50, 50, 850, 450), True)
+    old = dialog.corners
+    area = dialog.target()
+    start = (area.topLeft() + QPointF(*old[0]) * (area.width()/900)).toPoint()
+    end = start + QPoint(13, 6)
+    QTest.mousePress(dialog, Qt.MouseButton.LeftButton, pos=start)
+    QTest.mouseMove(dialog, end)
+    QTest.mouseRelease(dialog, Qt.MouseButton.LeftButton, pos=end)
+    assert dialog.corners[0] != old[0]
+    assert dialog.corners[1:] == old[1:]
+    assert dialog.valid()
+
+
+def test_cue_correction_seeds_next_live_session(app):
+    editor = Editor()
+    editor.use_image(sample(), (50, 50, 850, 450), "Frozen frame")
+    editor.region = object()
+    editor.grab()
+    point = editor.canvas.area().center() + QPointF(35, 68)
+    QTest.mouseClick(editor.canvas, Qt.MouseButton.LeftButton,
+                     Qt.KeyboardModifier.ShiftModifier, point.toPoint())
+    assert editor.anchor is not None and editor.anchor == editor.canvas.shot.cue
+    editor.reset()
+    assert editor.anchor is None
+    editor.close()

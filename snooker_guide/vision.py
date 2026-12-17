@@ -19,6 +19,8 @@ class Detection:
     balls: list[Point]
     radius: float
     direction: Point | None
+    whites: tuple[Point, ...] = ()
+    warning: Point | None = None
 
 
 def _centers(frame: np.ndarray, radius: float) -> list[Point]:
@@ -49,10 +51,14 @@ def _centers(frame: np.ndarray, radius: float) -> list[Point]:
 
     # Reject thin cue sticks, drawn lines, and centers in the cushion or pocket.
     scores[cv.blur(cloth, (round(r), round(r))) > 64] = 0
-    margin = max(2, round(0.76 * r))
+    # A 3D ball can extend past the inside cushion line in screen space.
+    # Keep its visible arc and apply the stricter rail score below.
+    margin = max(2, round(0.48 * r))
     scores[:margin] = scores[-margin:] = 0
     scores[:, :margin] = scores[:, -margin:] = 0
-    peaks = cv.dilate(scores, np.ones((2 * margin + 1,) * 2, np.uint8))
+    # Keep distinct nearby peaks until we know whether they are overlapping
+    # white discs or duplicate detections of a physical ball.
+    peaks = cv.dilate(scores, np.ones((2 * round(0.45 * r) + 1,) * 2, np.uint8))
     ys, xs = np.where((scores >= 0.53) & (scores == peaks))
 
     found: list[Point] = []
@@ -62,8 +68,6 @@ def _centers(frame: np.ndarray, radius: float) -> list[Point]:
         # Half of a pocket rim can match part of the template at a rail.
         rail_distance = min(x, y, scores.shape[1] - x, scores.shape[0] - y)
         if rail_distance < 1.3 * r and scores[y, x] < 0.72:
-            continue
-        if any(dist(point, (x, y)) < 1.62 * r for point in found):
             continue
         moments = cv.moments(scores[y - 2:y + 3, x - 2:x + 3] ** 4)
         found.append((x - 2 + moments["m10"] / moments["m00"],
@@ -97,11 +101,90 @@ def _aim_line(white: np.ndarray, cue: Point, r: float) -> Point | None:
     return direction
 
 
-def detect(frame: np.ndarray, radius: float | None = None) -> Detection:
+def _shaft_length(frame: np.ndarray, cue: Point, aim: Point, r: float) -> float:
+    """Measure a continuous narrow shaft behind the cue in units of ball radii.
+
+    Compare the center of the expected stick with both its sides. This works
+    with pale wood and dark shafts, without treating a nearby ball as a stick.
+    """
+    h, w = frame.shape[:2]
+    along = np.arange(1.2, 9, 0.2, dtype=np.float32) * r
+    across = np.array([-.60, -.1, 0, .1, .60], np.float32)[:, None] * r
+    dx, dy = aim
+    x = cue[0] - along * dx - across * dy
+    y = cue[1] - along * dy + across * dx
+    valid = ((x >= 0) & (x < w) & (y >= 0) & (y < h)).all(axis=0)
+    samples = cv.remap(frame, x, y, cv.INTER_LINEAR).astype(np.int16)
+    left, right = samples[0], samples[-1]
+    center = samples[1:-1]
+    contrast = np.minimum(np.abs(center - left).max(axis=2),
+                          np.abs(center - right).max(axis=2))
+    narrow = (np.abs(left - right).max(axis=1) < 40) & valid
+    shaft = narrow & ((contrast > 23) & (center.min(axis=2) < 225)).any(axis=0)
+    edges = np.flatnonzero(np.diff(np.r_[False, shaft, False]))
+    return max((0.2 * (b - a) for a, b in edges.reshape(-1, 2) if a <= 12), default=0.0)
+
+
+def _white_score(pixels: np.ndarray, inner: np.ndarray) -> float:
+    # A translucent destination disc tends to pick up the felt color. The
+    # physical ball often has a pink cast and a shaded rim. Brightness alone
+    # is unreliable, especially with the cue ball against a cushion.
+    blue, green, red = np.median(pixels, axis=0)
+    tint = (blue + red) / 2 - green
+    shading = np.median(pixels[inner]) - np.median(pixels[~inner])
+    return float(np.clip(tint / 6, -1, 1) + np.clip(shading / 10, 0, 1)
+                 + (pixels.mean() - 210) / 180)
+
+
+def _warning_marker(frame: np.ndarray, cue: Point, aim: Point,
+                    balls: list[Point], r: float) -> Point | None:
+    """Identify a red contact preview only when the white guide enters its face."""
+    if len(balls) < 2:
+        return None
+    normal = (-aim[1], aim[0])
+    offsets = np.asarray(balls) - cue
+    along, across = offsets @ aim, offsets @ normal
+    ahead = np.flatnonzero((along > 0) & (np.abs(across) < 1.9 * r))
+    if not ahead.size:
+        return None
+    # A marker is centered on the ray and touches the real ball in front.
+    # A colored ball grazed on its shoulder is not a marker.
+    i = ahead[np.argmin(along[ahead])]
+    marker = balls[i]
+    if abs(across[i]) > 0.2 * r or not any(
+        along[j] - along[i] > 0.45 * r and 1.78 * r < dist(marker, p) < 2.22 * r
+        for j, p in enumerate(balls)
+    ):
+        return None
+
+    # Inspect the unmasked pixels in coordinates along the shot. The line
+    # penetrates the near edge of the translucent disc. It can reappear
+    # beyond the real target, showing that ball's outgoing trajectory.
+    y, x = np.mgrid[-0.9:0.9:31j, -1.5:0.9:41j]
+    grid = marker + r * (x[..., None] * aim + y[..., None] * normal)
+    pixels = cv.remap(frame, grid.astype(np.float32), None, cv.INTER_LINEAR)
+    bright = (pixels.min(axis=2) > 176) & (np.abs(y) < 0.2)
+    entry = (x[0] >= -1.4) & (x[0] <= -0.56)
+    if bright[:, entry].any(axis=0).mean() < 0.85:
+        return None
+
+    # Keep numbered, shaded, or striped red balls. Ignore the guide itself
+    # only on the incoming side so a line passing through cannot qualify.
+    core = (x**2 + y**2 < 0.8**2) & ((x > 0.12) | (np.abs(y) > 0.22))
+    colors = pixels[core]
+    blue, green, red = median = np.median(colors, axis=0)
+    if red < 160 or red - max(blue, green) < 65 or abs(blue - green) > 50:
+        return None
+    spread, detail = np.percentile(np.abs(colors - median).max(axis=1), [95, 99])
+    return marker if spread <= 19 and detail <= 48 else None
+
+
+def detect(frame: np.ndarray, radius: float | None = None, *,
+           preferred_cue: Point | None = None) -> Detection:
     """Read a BGR uint8 crop. The default radius suits a pool table 28.5 radii tall.
 
-    A missing cue or line is reported as None. White location markers can look
-    like extra cue balls, so prefer the bright ball away from contact points.
+    A missing cue or aim is reported as None. A recent position can break
+    ties between visible white discs. It never creates a missing ball.
     """
     if frame.ndim != 3 or frame.shape[2] != 3 or frame.dtype != np.uint8:
         raise ValueError("Expected a BGR uint8 frame")
@@ -112,37 +195,72 @@ def detect(frame: np.ndarray, radius: float | None = None) -> Detection:
     if min(w, h) < 2 * r or r < 2:
         return Detection(None, [], r, None)
 
-    centers = _centers(frame, r)
+    centers: list[Point] = []
     balls: list[Point] = []
-    whites: list[tuple[Point, float]] = []
+    whites: list[Point] = []
+    scores: list[float] = []
     # Sample most of the disc. A stripe or number patch may be white at the
     # center, but usually has color around its perimeter.
     y, x = np.mgrid[-5:6, -5:6]
     samples = np.stack((x, y), axis=-1)[x**2 + y**2 <= 25] * (0.90 * r / 5)
-    for center in centers:
+    inner = np.linalg.norm(samples, axis=1) < 0.55 * r
+    for center in _centers(frame, r):
+        if any(dist(point, center) < 1.62 * r for point in balls):
+            continue
         xx, yy = np.rint(samples + center).astype(int).T
         pixels = frame[yy.clip(0, h - 1), xx.clip(0, w - 1)]
         neutral = (pixels.min(axis=1) >= 160) & (np.ptp(pixels, axis=1) <= 45)
         if neutral.mean() > 0.86:
-            whites.append((center, float(pixels.mean())))
-        else:
+            # The projected ball can overlap the cue during a close shot.
+            if any(dist(p, center) < 0.65 * r for p in whites):
+                continue
+            whites.append(center)
+            scores.append(_white_score(pixels, inner))
+        elif all(dist(p, center) >= 1.62 * r for p in whites):
             balls.append(center)
+        else:
+            continue
+        centers.append(center)
 
     if not whites:
         return Detection(None, balls, r, None)
 
-    def cue_score(candidate: tuple[Point, float]) -> float:
-        point, brightness = candidate
-        x, y = point
-        on_rail = min(x, y, w - x, h - y) < 1.3 * r
-        touching = any(dist(point, p) < 2.25 * r for p in balls)
-        return brightness - 30 * (touching or on_rail)
+    for i, point in enumerate(whites):
+        if preferred_cue is not None and dist(preferred_cue, point) < 0.6 * r:
+            scores[i] += 1
+        if any(dist(point, p) < 2.25 * r for p in balls):
+            scores[i] -= 0.2
 
-    cue, _ = max(whites, key=cue_score)
+    # The line between two white discs has no intrinsic polarity. The stick
+    # extends away from the real ball, on the opposite side from the marker.
+    axis = None
+    if len(whites) == 2:
+        a, b = whites
+        separation = dist(a, b)
+        axis = ((b[0] - a[0]) / separation, (b[1] - a[1]) / separation)
+        reverse = (-axis[0], -axis[1])
+        shafts = [_shaft_length(frame, a, axis, r), _shaft_length(frame, b, reverse, r)]
+        for i, length in enumerate(shafts):
+            if length >= 1.4:
+                scores[i] += 5 + min(3, length)
+        if scores[1] > scores[0]:
+            axis = reverse
+        if separation > 4 * r and max(shafts) < 1.4:
+            axis = None
+
+    cue = whites[int(np.argmax(scores))]
     white = cv.inRange(frame, (185, 185, 185), (255, 255, 255))
     for x, y in centers:
         cv.circle(white, (round(x), round(y)), round(1.15 * r), 0, -1)
-    return Detection(cue, balls, r, _aim_line(white, cue, r))
+    direction = _aim_line(white, cue, r)
+    if axis is not None and (direction is None or dist(axis, direction) > 0.1):
+        direction = axis
+    warning = None
+    if len(whites) == 1 and direction is not None:
+        warning = _warning_marker(frame, cue, direction, balls, r)
+        if warning is not None:
+            balls.remove(warning)
+    return Detection(cue, balls, r, direction, tuple(whites), warning)
 
 
 def estimate_radius(frame: np.ndarray) -> float:

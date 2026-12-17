@@ -13,9 +13,12 @@ from PySide6.QtWidgets import (
     QLabel, QMessageBox, QVBoxLayout, QWidget,
 )
 
+from . import __version__
 from .capture import Overlay, Region, snapshot
+from .corners import find_corners
 from .model import Shot, demo
 from .paint import COLORS, icon, image_from_bgr
+from .projection import TableView
 from .selection import Selection
 from .table import find_table
 from .vision import detect, estimate_radius
@@ -26,12 +29,13 @@ class Editor(QWidget):
     def __init__(self):
         super().__init__()
         self.setObjectName("main")
-        self.setWindowTitle("Snooker Guide")
+        self.setWindowTitle(f"Snooker Guide  {__version__}")
         self.setWindowIcon(icon("logo"))
         available = self.screen().availableGeometry()
         self.resize(min(1190, available.width() - 24), min(738, available.height() - 65))
         self.setAcceptDrops(True)
         self.frame = self.crop = self.bounds = None
+        self.quad = self.anchor = None
         self.overlay = self.region = self.display = None
         self.mode = "Practice table"
         self.manual = False
@@ -59,11 +63,12 @@ class Editor(QWidget):
         content.addWidget(board, 1)
         self.heading = label("", "heading")
         self.count = label("", "sub")
-        self.reselect = button("  Set bounds", self.reframe, "capture", "plain")
+        self.reselect = button("  Set corners", self.reframe, "capture", "plain")
         row(layout, self.heading, self.count, None, self.reselect,
             button(" Reset shot", self.reset, "reset", "plain"))
         self.canvas = Canvas()
         self.canvas.edited.connect(self.edited)
+        self.canvas.cue_placed.connect(self.anchor_cue)
         QShortcut("Left", self, activated=lambda: self.nudge(-0.05))
         QShortcut("Right", self, activated=lambda: self.nudge(0.05))
         QShortcut("Shift+Left", self, activated=lambda: self.nudge(-0.005))
@@ -96,7 +101,7 @@ class Editor(QWidget):
         self.auto = button("Auto", self.auto_radius, style="plain")
         self.auto.setToolTip("Estimate ball radius from the table and run detection again.")
         row(settings, label("Radius"), self.auto, None, self.radius, gap=2)
-        self.radius.setToolTip("Adjust in source pixels. Changing radius runs detection again.")
+        self.radius.setToolTip("Adjust in table pixels. Changing radius runs detection again.")
         self.marks = Toggle("Ball outlines", False)
         self.numbers = Toggle("Number hits", True)
         row(settings, label("Ball outlines"), None, self.marks)
@@ -168,9 +173,14 @@ class Editor(QWidget):
             self.marks.setChecked(True)
         self.refresh()
 
+    def anchor_cue(self):
+        if self.region is not None:
+            self.anchor = self.canvas.shot.cue
+
     def nudge(self, degrees):
         shot = self.canvas.shot
         if shot.direction is not None:
+            shot.warning = None
             angle = radians(degrees)
             x, y = shot.direction
             shot.direction = x*cos(angle) - y*sin(angle), x*sin(angle) + y*cos(angle)
@@ -178,6 +188,7 @@ class Editor(QWidget):
 
     def reset(self):
         self.manual = False
+        self.anchor = None
         if self.crop is None:
             self.canvas.shot = demo()
             self.canvas.image = QImage()
@@ -212,7 +223,11 @@ class Editor(QWidget):
             end = {"rail": "Cushion", "pocket": "Pocket", "ball": "Depth limit"}
             status = f"{n} hit{'s' if n != 1 else ''} shown   /   {end[board.path[-1].kind]}"
         self.status.setText(status)
-        if not shot.direction:
+        if self.anchor is not None:
+            self.source.setText("Cue set for live tracking")
+        elif shot.warning is not None:
+            self.source.setText("Red marker · Check target")
+        elif not shot.direction:
             self.source.setText("Waiting for aim")
         elif self.manual:
             self.source.setText("Manual aim")
@@ -239,28 +254,31 @@ class Editor(QWidget):
             if frame is None or frame.shape[0] < 80 or frame.shape[1] < 160:
                 raise ValueError("Choose an image at least 160 by 80 pixels.")
             bounds = find_table(frame)
+            corners = None
             if not bounds:
                 bounds = (0, 0, frame.shape[1], frame.shape[0])
                 chosen = Selection(self.screen(), frame, bounds, False)
                 if not chosen.exec():
                     return
                 bounds = chosen.bounds
-            self.use_image(frame, bounds, "Image")
+                corners = chosen.corners
+            self.use_image(frame, bounds, "Image", corners)
         except (OSError, ValueError, cv2.error) as exc:
             self.alert(f"Cannot read image. {exc}")
 
-    def use_image(self, frame, bounds, mode):
+    def use_image(self, frame, bounds, mode, corners=None):
+        self.quad = corners or find_corners(frame, bounds)
+        view = TableView(self.quad)
         self.mode, self.frame, self.bounds = mode, frame, bounds
         self.region = None
         self.resume.hide()
-        x, y, right, bottom = bounds
-        self.crop = frame[y:bottom, x:right].copy()
+        self.crop = view.extract(frame)
         self.auto_radius()
 
     def reframe(self):
-        chosen = Selection(self.screen(), self.frame, self.bounds, False)
+        chosen = Selection(self.screen(), self.frame, self.bounds, False, self.quad)
         if chosen.exec():
-            self.use_image(self.frame, chosen.bounds, self.mode)
+            self.use_image(self.frame, chosen.bounds, self.mode, chosen.corners)
 
     def alert(self, message):
         QMessageBox.warning(self, "Snooker Guide", str(message))
@@ -276,10 +294,10 @@ class Editor(QWidget):
             chosen = Selection(self.capture_screen, frame, find_table(frame), True)
             if chosen.exec() == QDialog.DialogCode.Accepted:
                 self.display = self.capture_screen
-                region = Region.create(monitor, self.display, chosen.bounds)
-                x, y, right, bottom = chosen.bounds
+                view = TableView(chosen.corners)
+                region = Region.create(monitor, self.display, view.bounds, view)
                 # Only the selected rectangle is retained after calibration.
-                crop = frame[y:bottom, x:right].copy()
+                crop = view.extract(frame)
                 self.mode, self.crop = "Screen capture", crop
                 self.frame = self.bounds = None
                 self.region = region
@@ -307,7 +325,7 @@ class Editor(QWidget):
             self.overlay = Overlay(self.display, self.region, self.radius_value(),
                                    contacts=self.contacts.value, bounces=self.bounces.value,
                                    marks=self.marks.isChecked(), numbers=self.numbers.isChecked(),
-                                   pointer=self.pointer.isChecked())
+                                   pointer=self.pointer.isChecked(), anchor=self.anchor)
             self.overlay.stopped.connect(self.freeze)
             self.overlay.start()
         except Exception as exc:
@@ -322,6 +340,7 @@ class Editor(QWidget):
             overlay.stop()
             error = overlay.reader.error
             if overlay.current:
+                self.anchor = overlay.reader.tracker.anchor
                 self.crop, self.canvas.shot, self.manual = overlay.current
                 self.canvas.image = image_from_bgr(self.crop)
                 self.mode = "Frozen frame"
@@ -354,11 +373,23 @@ def main():
     if sys.argv[1:] == ["--self-test"]:
         # Exercise bundled Qt plugins, NumPy and OpenCV without taking a screenshot.
         frame = np.full((400, 800, 3), (40, 104, 34), np.uint8)
-        cv2.circle(frame, (640, 200), 14, (232, 232, 232), -1)
+        cv2.circle(frame, (640, 200), 14, (230, 218, 226), -1)
+        cv2.line(frame, (658, 200), (799, 200), (151, 170, 199), 5)
+        cv2.circle(frame, (328, 200), 14, (240, 247, 240), -1)
         cv2.circle(frame, (300, 200), 14, (11, 17, 224), -1)
         cv2.line(frame, (620, 200), (334, 200), (250, 250, 250), 3)
-        editor.use_image(frame, (0, 0, 800, 400), "Self-test")
-        ok = editor.canvas.path and editor.canvas.path[0].kind == "ball"
+        corners = ((27, 14), (813, 14), (828, 414), (12, 414))
+        base = np.float32([(0, 0), (800, 0), (800, 400), (0, 400)])
+        tilt = cv2.getPerspectiveTransform(base, np.float32(corners))
+        tilted = cv2.warpPerspective(frame, tilt, (840, 428))
+        editor.use_image(tilted, (12, 14, 828, 414), "Self-test", corners)
+        ok = (editor.canvas.path and editor.canvas.path[0].kind == "ball"
+              and editor.canvas.shot.cue[0] > 630 and editor.canvas.shot.direction[0] < -.99)
+        cv2.circle(frame, (328, 200), 14, (47, 71, 218), -1)
+        cv2.line(frame, (620, 200), (334, 200), (250, 250, 250), 2)
+        editor.use_image(frame, (0, 0, 800, 400), "Marker test")
+        ok = (ok and editor.canvas.shot.warning is not None
+              and len(editor.canvas.shot.balls) == 1 and editor.canvas.path[0].target == 0)
         sys.exit(0 if ok and not editor.grab().isNull() else 1)
     editor.show()
     if len(sys.argv) == 2 and Path(sys.argv[1]).is_file():

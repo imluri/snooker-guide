@@ -14,16 +14,20 @@ class Shot:
     cue: Point | None
     balls: list[Point]
     direction: Point | None = None
+    warning: Point | None = None
 
     @classmethod
     def from_detection(cls, size: tuple[int, int], result: Detection) -> "Shot":
-        return cls(size, result.radius, result.cue, list(result.balls), result.direction)
+        return cls(size, result.radius, result.cue, list(result.balls), result.direction,
+                   result.warning)
 
     def aim(self, at: Point) -> None:
+        self.warning = None
         if self.cue is not None and dist(self.cue, at) > 1:
             self.direction = at[0] - self.cue[0], at[1] - self.cue[1]
 
     def edit(self, at: Point, *, cue: bool) -> None:
+        self.warning = None
         nearest = min(self.balls, key=lambda p: dist(at, p), default=None)
         if nearest is not None and dist(at, nearest) <= self.radius * 1.3:
             self.balls.remove(nearest)
