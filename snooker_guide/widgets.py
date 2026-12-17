@@ -111,10 +111,11 @@ class Toggle(QPushButton):
 class Stepper(QWidget):
     changed = Signal()
 
-    def __init__(self, name, value, limit, *, radius=False):
+    def __init__(self, name, value, limit, *, radius=False, minimum=0, suffix=""):
         super().__init__()
         self.setFixedSize(114, 29)
         self.value, self.limit, self.radius = value, limit, radius
+        self.minimum, self.suffix = minimum, suffix
         self.display = label("")
         self.display.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.display.setFixedWidth(54)
@@ -126,16 +127,17 @@ class Stepper(QWidget):
         for item, action in ((self.minus, "Decrease"), (self.plus, "Increase")):
             item.setFixedSize(29, 29)
             item.setAccessibleName(f"{action} {name}")
+            item.setAutoRepeat(True)
         for item in (self.minus, self.display, self.plus):
             layout.addWidget(item)
         self.set(value)
 
     def set(self, value):
-        floor = 3 if self.radius and value else 0
+        floor = 3 if self.radius and value else self.minimum
         self.value = max(floor, min(self.limit, value))
         self.minus.setEnabled(self.value > floor)
         self.plus.setEnabled(self.value < self.limit)
-        text = str(self.value)
+        text = f"{self.value}{self.suffix}"
         if self.radius:
             text = f"{self.value} px" if self.value else "Auto"
         self.display.setText(text)

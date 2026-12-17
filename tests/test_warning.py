@@ -62,3 +62,17 @@ def test_preserve_real_red_ball(options):
     assert result.warning is None
     expected = (260, 228 + options.get("offset", 0))
     assert any(dist(p, expected) < 2 for p in result.balls)
+
+
+@pytest.mark.parametrize("end,warning", [(134, True), (140, False)])
+def test_thin_guide_with_stick_requires_entry_into_red_marker(end, warning):
+    frame = np.full((228, 456, 3), (42, 82, 40), np.uint8)
+    cv.circle(frame, (114, 114), 8, (35, 103, 214), -1, cv.LINE_AA)
+    cv.circle(frame, (130, 114), 8, (47, 71, 218), -1, cv.LINE_AA)
+    cv.line(frame, (270, 114), (end, 114), (175, 180, 183), 1)
+    cv.circle(frame, (270, 114), 8, (239, 223, 234), -1, cv.LINE_AA)
+    cv.line(frame, (281, 114), (384, 114), (145, 170, 202), 2, cv.LINE_AA)
+    result = detect(frame)
+    assert result.direction == pytest.approx((-1, 0), abs=.01)
+    assert (result.warning is not None) == warning
+    assert len(result.balls) == (1 if warning else 2)

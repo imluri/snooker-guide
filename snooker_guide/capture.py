@@ -102,7 +102,7 @@ class Overlay(QWidget):
 
     def __init__(self, screen, region: Region, radius: float | None, *,
                  contacts: int, bounces: int, marks: bool, numbers: bool, pointer: bool,
-                 anchor=None):
+                 anchor=None, rail_response: float = 1.0):
         flags = Qt.WindowType
         super().__init__(None, flags.Tool | flags.FramelessWindowHint |
                          flags.WindowStaysOnTopHint | flags.WindowTransparentForInput |
@@ -113,6 +113,7 @@ class Overlay(QWidget):
         self.setGeometry(screen.geometry())
         self.region = region
         self.contacts, self.bounces = contacts, bounces
+        self.rail_response = rail_response
         self.marks, self.numbers, self.pointer = marks, numbers, pointer
         self.reader = Reader(region, radius, anchor)
         self.reader.finished.connect(self.stopped)
@@ -168,12 +169,13 @@ class Overlay(QWidget):
                     shot.aim(self.region.table_point(point))
                     status = "Pointer aim"
                 else:
-                    status = "Red marker" if shot.warning is not None else "Line locked"
+                    status = "Red marker" if shot.warning is not None else "Aim locked"
                 status += f"    {len(shot.balls)} objects"
             self.current = frame, shot, self.pointer or original.direction is None
             p.save()
             self.region.apply(p)
-            guides(p, shot, shot.path(self.contacts, self.bounces), self.marks, self.numbers)
+            path = shot.path(self.contacts, self.bounces, self.rail_response)
+            guides(p, shot, path, self.marks, self.numbers)
             p.restore()
         pill = QRectF((self.width() - 384) / 2, 12, 384, 32)
         p.setPen(Qt.PenStyle.NoPen)

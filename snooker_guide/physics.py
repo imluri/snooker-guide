@@ -77,6 +77,8 @@ def trace(
     direction: Point,
     max_contacts: int = 4,
     max_bounces: int = 1,
+    *,
+    rail_response: float = 1.0,
 ) -> list[Segment]:
     """Follow the transferred shot from the cue through successive object balls.
 
@@ -87,10 +89,12 @@ def trace(
 
     Each struck ball starts at its own center and travels along the collision
     normal. Simultaneous hits favor the most central one, then input order.
+    At each cushion, rail_response (0, 1] scales the reflected normal component
+    relative to the tangential one. The default gives a mirror reflection.
     This is a guide, ignoring secondary motion, power, friction, spin and jaws.
     """
     left, top, right, bottom = bounds
-    if not all(map(isfinite, (*bounds, radius))) or radius <= 0:
+    if not all(map(isfinite, (*bounds, radius))) or radius <= 0 or not 0 < rail_response <= 1:
         return []
     box = left + radius, top + radius, right - radius, bottom - radius
     x0, y0, x1, y1 = box
@@ -134,7 +138,13 @@ def trace(
             path.append(Segment(start, end, stage, "rail"))
             if bounces >= max_bounces:
                 break
-            dx, dy = (-dx, dy) if vertical else (dx, -dy)
+            if vertical:
+                dx = -dx * rail_response
+            else:
+                dy = -dy * rail_response
+            # The next collision calculation needs a unit ray.
+            length = hypot(dx, dy)
+            dx, dy = dx / length, dy / length
             start = end
             bounces += 1
     return path

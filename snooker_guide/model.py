@@ -40,11 +40,11 @@ class Shot:
             self.cue = at
             self.direction = None
 
-    def path(self, contacts: int, bounces: int) -> list[Segment]:
+    def path(self, contacts: int, bounces: int, rail_response: float = 1.0) -> list[Segment]:
         if self.cue is None or self.direction is None:
             return []
         return trace((0, 0, *self.size), self.radius, self.cue, self.balls,
-                     self.direction, contacts, bounces)
+                     self.direction, contacts, bounces, rail_response=rail_response)
 
 
 def demo() -> Shot:

@@ -88,16 +88,20 @@ class Editor(QWidget):
         side, settings = panel()
         side.setFixedWidth(281)
         content.addWidget(side)
-        settings.setSpacing(14)
+        settings.setSpacing(12)
         settings.addWidget(label("Guide settings", "heading"))
         settings.addSpacing(2)
         self.contacts = Stepper("chain depth", 4, 6)
         self.bounces = Stepper("cushion rebounds", 1, 4)
+        self.rail = Stepper("rail response", 76, 100, minimum=1, suffix="%")
         self.radius = Stepper("ball radius", 0, 150, radius=True)
         self.contacts.setToolTip("How many struck balls to follow. Zero shows just the cue line.")
         self.bounces.setToolTip("Total cushion reflections along the entire shot.")
+        self.rail.setToolTip("100% gives equal angles. Lower values send the ball closer "
+                             "to the rail after a bounce. Hold + or − to adjust.")
         row(settings, label("Chain depth"), None, self.contacts)
         row(settings, label("Rebounds"), None, self.bounces)
+        row(settings, label("Rail response"), None, self.rail)
         self.auto = button("Auto", self.auto_radius, style="plain")
         self.auto.setToolTip("Estimate ball radius from the table and run detection again.")
         row(settings, label("Radius"), self.auto, None, self.radius, gap=2)
@@ -143,10 +147,11 @@ class Editor(QWidget):
         self.numbers.toggled.connect(self.refresh)
         self.contacts.changed.connect(self.refresh)
         self.bounces.changed.connect(self.refresh)
+        self.rail.changed.connect(self.refresh)
         self.radius.changed.connect(self.reset)
 
     def aim_help(self):
-        self.hint.setText("Follow the white line. If it disappears, aim toward the pointer."
+        self.hint.setText("Follow the line or cue stick. Use the pointer if both are unclear."
                           if self.auto_line.isChecked() else
                           "Always aim from the cue ball toward the pointer on screen.")
 
@@ -213,7 +218,7 @@ class Editor(QWidget):
             self.radius.display.setText("21 px")
         board.marks = self.marks.isChecked()
         board.numbers = self.numbers.isChecked()
-        board.path = shot.path(self.contacts.value, self.bounces.value)
+        board.path = shot.path(self.contacts.value, self.bounces.value, self.rail.value / 100)
         if shot.cue is None:
             status = "Click the cue ball to place it"
         elif not board.path:
@@ -232,7 +237,7 @@ class Editor(QWidget):
         elif self.manual:
             self.source.setText("Manual aim")
         else:
-            self.source.setText("Sample shot" if practice else "White line detected")
+            self.source.setText("Sample shot" if practice else "Aim detected")
         board.update()
 
     def dragEnterEvent(self, event):
@@ -324,6 +329,7 @@ class Editor(QWidget):
         try:
             self.overlay = Overlay(self.display, self.region, self.radius_value(),
                                    contacts=self.contacts.value, bounces=self.bounces.value,
+                                   rail_response=self.rail.value / 100,
                                    marks=self.marks.isChecked(), numbers=self.numbers.isChecked(),
                                    pointer=self.pointer.isChecked(), anchor=self.anchor)
             self.overlay.stopped.connect(self.freeze)

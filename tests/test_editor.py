@@ -73,6 +73,21 @@ def test_corrections_and_manual_aim():
     assert shot.path(3, 1)
 
 
+def test_adjustable_bank_angle_in_editor(app):
+    editor = Editor()
+    editor.canvas.shot.balls.clear()
+    editor.canvas.shot.aim((400, 490))
+    editor.refresh()
+    assert editor.rail.display.text() == "76%"
+    bank = editor.canvas.path
+    editor.rail.set(100)
+    assert editor.rail.display.text() == "100%"
+    assert editor.canvas.path[0] == bank[0]
+    assert editor.canvas.path[1].end != bank[1].end
+    assert editor.canvas.path == editor.canvas.shot.path(4, 1)
+    editor.close()
+
+
 def test_negative_monitor_origin_and_fractional_scaling():
     monitor = dict(left=-1920, top=0, width=1920, height=1080)
 

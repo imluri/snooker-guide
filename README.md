@@ -2,7 +2,7 @@
 
 Draw a cue line, see where the next ball travels, and follow a combination shot through up to six object balls. Snooker Guide reads a top-down table from your screen or a saved image. It runs locally on Windows.
 
-**[Windows x64 installer](https://github.com/imluri/snooker-guide/releases/download/v0.1.1/SnookerGuide-0.1.1-windows-x64.msi)** · [Portable ZIP](https://github.com/imluri/snooker-guide/releases/latest/download/SnookerGuide-windows-x64.zip) · [Release notes](https://github.com/imluri/snooker-guide/releases) · [Run from source](#run-from-source)
+**[Windows x64 installer](https://github.com/imluri/snooker-guide/releases/download/v0.1.2/SnookerGuide-0.1.2-windows-x64.msi)** · [Portable ZIP](https://github.com/imluri/snooker-guide/releases/latest/download/SnookerGuide-windows-x64.zip) · [Release notes](https://github.com/imluri/snooker-guide/releases) · [Run from source](#run-from-source)
 
 ![The built-in practice table shows a three-ball combination into the top-right pocket.](assets/practice.png)
 
@@ -21,7 +21,7 @@ The practice table opens with a three-ball shot. Drag across the felt to change 
 3. Press **Enter** to start the click-through overlay. For a single still in the editor, press **Space**. **Esc** cancels.
 4. Press **F8** to stop live capture and inspect the last frame. **Resume live** reuses the area and guide settings. Capture again if the table moves or changes size.
 
-**Auto line** follows a visible white aim line. If it can't find one, the guide aims from the cue ball toward the pointer. **Pointer** always uses that direction. The overlay does not move the pointer or take shots.
+**Auto line** follows the white aim line. When the cue and destination overlap, the guide can also read the direction of a visible wood-colored cue stick. If neither is clear, the status changes to **Pointer aim** and the line follows your pointer. Select **Pointer** to use that mode all the time. The overlay does not move the pointer or take shots.
 
 **If the guide starts at the white destination marker**, press **F8**, hold **Shift** and click the real cue ball, then select **Resume live**. The correction follows that white candidate until the cue leaves its spot. The detector checks for a stick behind the ball, compares the shading and color of the white circles, and uses the previous frame to break ties.
 
@@ -32,6 +32,8 @@ Live mode requires Windows 10 version 2004 or newer, including Windows 11. It us
 ## Read and adjust the guide
 
 The white path belongs to the cue ball. A hollow circle shows where its center will be at contact. The numbered colors follow the struck balls in order. A dot marks a cushion or pocket. Set **Chain depth** to zero for the cue line alone. **Rebounds** controls the total number of rail reflections across the shot.
+
+**Rail response** adjusts the angle after a cushion hit. The editor starts at **76%**, an estimate from one single-player bank shot on a tilted virtual pool table. Set it to **100%** for equal angles. If the real ball travels closer to the rail than the guide shows, lower the value. Raise it if the ball travels farther away from the rail. Hold **+** or **−** to adjust quickly. Changes apply to the current session and carry over to **Resume live**.
 
 | Editor control | Effect |
 | --- | --- |
@@ -50,7 +52,7 @@ Manual object positions and aim apply to the still frame. Setting a new radius r
 - Automatic selection expects a horizontal green or blue table close to 2:1. For other cloth colors or a tight crop, draw the rectangle yourself. On an opened image use **Set corners**.
 - For slight camera tilt, the guide fits four cushion lines and straightens the playing surface to a 2:1 rectangle before computing the shot. It projects the result back onto the live view. If a rail is obscured, check the four handles manually. A steep camera angle, lens distortion or the height of the balls can still affect accuracy.
 - Give the detector a clear view of the cue and the other balls. Check **Ball outlines** and **Radius** when balls are tiny, partly obscured or very similar to the cloth. A dotted or short line may need manual aiming.
-- The model casts a ray against balls expanded by one radius and follows the line between centers at impact. It assumes equal radii and mirror reflections. It ignores power, spin, throw, friction, pocket jaws and secondary motions. A tight rack shows one possible sequence. Small errors grow with each hit.
+- The model casts a ray against balls expanded by one radius and follows the line between centers at impact. It assumes equal radii. At a cushion it reverses the perpendicular component of the direction and scales it by **Rail response**. It ignores power, spin, throw, rolling friction, pocket jaws and secondary motions. Lines show directions without estimating where balls stop. A tight rack shows one possible sequence. Small errors grow with each hit.
 - Screen capture starts only on request. Calibration takes one monitor image. Live capture reads only the selected rectangle, including anything placed over it. The app keeps frames in memory, with no upload, recording, game-process access or input automation.
 - Use the overlay for practice where external guides are allowed.
 
@@ -80,7 +82,7 @@ The tests use synthetic scenes. The self-test runs a generated frame through the
 To also build the MSI, extract the [WiX 3.14.1 binaries](https://github.com/wixtoolset/wix3/releases/tag/wix3141rtm) to a separate folder. Point `--wix` at the directory containing `candle.exe` and `light.exe`. Run this after the portable build.
 
 ```powershell
-.\.venv\Scripts\python.exe scripts\installer.py --wix C:\tools\wix314 --version 0.1.1
+.\.venv\Scripts\python.exe scripts\installer.py --wix C:\tools\wix314 --version 0.1.2
 ```
 
 For contributions, keep example images synthetic or use material you have permission to share. Add a regression test for detection or geometry changes. The main modules are [table calibration](snooker_guide/table.py), [vision](snooker_guide/vision.py), [shot geometry](snooker_guide/physics.py) and [screen capture](snooker_guide/capture.py).

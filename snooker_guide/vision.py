@@ -77,7 +77,7 @@ def _centers(frame: np.ndarray, radius: float) -> list[Point]:
     return [((x + 0.5) / scale - 0.5, (y + 0.5) / scale - 0.5) for x, y in found]
 
 
-def _aim_line(white: np.ndarray, cue: Point, r: float) -> Point | None:
+def _aim_line(white: np.ndarray, cue: Point, r: float, marker: Point | None = None) -> Point | None:
     """Fit a thin white segment starting just outside the cue ball."""
     best_length = 1.4 * r
     direction = None
@@ -94,7 +94,21 @@ def _aim_line(white: np.ndarray, cue: Point, r: float) -> Point | None:
         dx, dy = x - cue[0], y - cue[1]
         along = vx * dx + vy * dy
         gap = abs(along) - length / 2
-        if not 0.75 * r < gap < 2.6 * r or abs(vx * dy - vy * dx) > 0.45 * r:
+        offset = vx * dy - vy * dx
+        if not 0.75 * r < gap < 2.6 * r:
+            continue
+        if marker is not None:
+            # At a tilted rail both white centers can be displaced equally
+            # from the guide. Require a line spanning them with matching offsets.
+            mx, my = x - marker[0], y - marker[1]
+            far = vx * mx + vy * my
+            far_gap = abs(far) - length / 2
+            far_offset = vx * my - vy * mx
+            if (along * far >= 0 or not 0.75 * r < far_gap < 2 * r or gap > 2 * r
+                    or max(abs(offset), abs(far_offset)) > 0.8 * r
+                    or abs(offset - far_offset) > 0.35 * r):
+                continue
+        elif abs(offset) > 0.45 * r:
             continue
         direction = (vx, vy) if along > 0 else (-vx, -vy)
         best_length = length
@@ -123,6 +137,43 @@ def _shaft_length(frame: np.ndarray, cue: Point, aim: Point, r: float) -> float:
     shaft = narrow & ((contrast > 23) & (center.min(axis=2) < 225)).any(axis=0)
     edges = np.flatnonzero(np.diff(np.r_[False, shaft, False]))
     return max((0.2 * (b - a) for a, b in edges.reshape(-1, 2) if a <= 12), default=0.0)
+
+
+def _shaft_aim(frame: np.ndarray, cue: Point, r: float) -> Point | None:
+    """Recover the aim from a visible stick when the contact disc covers the cue."""
+    angles = np.deg2rad(np.arange(360, dtype=np.float32))[:, None]
+    dx, dy = np.cos(angles), np.sin(angles)
+    depth = np.arange(1.25, 14, 0.25, dtype=np.float32) * r
+    x, y = cue[0] + depth * dx, cue[1] + depth * dy
+
+    # Follow narrow features with similar cloth on both sides. A crossing
+    # ball can interrupt the shaft, so count support along the entire ray.
+    def sample(offset):
+        pixels = cv.remap(frame, x - offset * dy, y + offset * dx, cv.INTER_LINEAR)
+        return pixels.astype(np.int16)
+
+    center = sample(0)
+    left, right = sample(-0.55 * r), sample(0.55 * r)
+    sides = (np.abs(left - right).max(axis=2) < 35) & (left.max(axis=2) > 25)
+    contrast = np.abs(center - (left + right) // 2).max(axis=2)
+    b, g, red = cv.split(center)
+    # Require wood-tone pixels along the shaft. This prevents a white
+    # outgoing guide on the other side of the target from reversing the aim.
+    wood = (red > b + 10) & (red > g + 5) & (red > 100) & (red - b < 130)
+    hits = sides & (contrast > 35) & wood
+    support = hits.sum(axis=1)
+    support[hits[:, :9].sum(axis=1) < 3] = 0
+    peak = support.argmax()
+    if support[peak] < 16:
+        return None
+    nearby = np.abs((np.arange(360) - peak + 180) % 360 - 180) < 5
+    if support[~nearby].max() >= 0.8 * support[peak]:
+        return None
+    # Average adjacent rays across the shaft, then point away from the stick.
+    weight = (support * nearby).astype(float) ** 3
+    vector = weight @ np.hstack((dx, dy))
+    vx, vy = -vector / np.linalg.norm(vector)
+    return float(vx), float(vy)
 
 
 def _white_score(pixels: np.ndarray, inner: np.ndarray) -> float:
@@ -163,7 +214,10 @@ def _warning_marker(frame: np.ndarray, cue: Point, aim: Point,
     y, x = np.mgrid[-0.9:0.9:31j, -1.5:0.9:41j]
     grid = marker + r * (x[..., None] * aim + y[..., None] * normal)
     pixels = cv.remap(frame, grid.astype(np.float32), None, cv.INTER_LINEAR)
-    bright = (pixels.min(axis=2) > 176) & (np.abs(y) < 0.2)
+    # At small scales the line can be only one pixel wide. Rectification
+    # mixes it with the cloth. Still require a continuous run into the face.
+    threshold = 156 if r < 10 else 176
+    bright = (pixels.min(axis=2) > threshold) & (np.abs(y) < 0.2)
     entry = (x[0] >= -1.4) & (x[0] <= -0.56)
     if bright[:, entry].any(axis=0).mean() < 0.85:
         return None
@@ -245,17 +299,26 @@ def detect(frame: np.ndarray, radius: float | None = None, *,
                 scores[i] += 5 + min(3, length)
         if scores[1] > scores[0]:
             axis = reverse
-        if separation > 4 * r and max(shafts) < 1.4:
+        if max(shafts) < 1.4:
             axis = None
 
     cue = whites[int(np.argmax(scores))]
     white = cv.inRange(frame, (185, 185, 185), (255, 255, 255))
     for x, y in centers:
         cv.circle(white, (round(x), round(y)), round(1.15 * r), 0, -1)
-    direction = _aim_line(white, cue, r)
+    marker = None
+    if len(whites) == 2 and axis is None:
+        marker = b if cue == a else a
+        if separation > 4.8 * r:
+            # Mask elliptical rims that can merge with an offset line.
+            for x, y in whites:
+                cv.circle(white, (round(x), round(y)), round(1.52 * r), 0, -1)
+    direction = _aim_line(white, cue, r, marker)
     if axis is not None and (direction is None or dist(axis, direction) > 0.1):
         direction = axis
     warning = None
+    if len(whites) == 1 and direction is None:
+        direction = _shaft_aim(frame, cue, r)
     if len(whites) == 1 and direction is not None:
         warning = _warning_marker(frame, cue, direction, balls, r)
         if warning is not None:
