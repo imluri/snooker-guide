@@ -126,6 +126,11 @@ class Editor(QWidget):
             choice.setCheckable(True)
             group.addButton(choice)
         row(settings, self.auto_line, self.game_line, self.pointer, gap=4)
+        self.stick_label = label("Cue stick")
+        self.cue_stick = Toggle("Cue stick", True)
+        self.cue_stick.setToolTip("Use the visible cue stick when there is no current or held line.")
+        row(settings, self.stick_label, None, self.cue_stick)
+        self.cue_stick.toggled.connect(self.change_stick)
         self.hint = label("", "sub")
         self.hint.setWordWrap(True)
         self.hint.setMinimumHeight(38)
@@ -158,10 +163,11 @@ class Editor(QWidget):
         if not checked:
             return
         was_game = self.aim_mode == "game"
+        self.stick_label.setVisible(choice is self.game_line)
+        self.cue_stick.setVisible(choice is self.game_line)
         if choice is self.game_line:
             self.aim_mode = "game"
-            self.hint.setText("Follow the game’s white line. Hold for up to "
-                              f"{LiveAim.GAME_LINE_HOLD_SECONDS:g} s when it fades.")
+            self.stick_hint()
         elif choice is self.auto_line:
             self.aim_mode = "auto"
             self.hint.setText("Follow the line or stick. Hold aim over off-table controls.")
@@ -170,6 +176,19 @@ class Editor(QWidget):
             self.hint.setText("Always aim from the cue ball toward the pointer on screen.")
         if self.crop is not None and not self.manual and was_game != (self.aim_mode == "game"):
             self.read_frame()
+
+    def stick_hint(self):
+        if self.cue_stick.isChecked():
+            self.hint.setText("Use the stick only when no white line is visible or held.")
+        else:
+            self.hint.setText("Follow the game’s white line. Hold for up to "
+                              f"{LiveAim.GAME_LINE_HOLD_SECONDS:g} s when it fades.")
+
+    def change_stick(self):
+        if self.aim_mode == "game":
+            self.stick_hint()
+            if self.crop is not None and not self.manual:
+                self.read_frame()
 
     def auto_radius(self):
         self.estimate = None
@@ -205,6 +224,7 @@ class Editor(QWidget):
         shot = self.canvas.shot
         if shot.direction is not None:
             shot.warning = shot.marker = shot.object_guide = None
+            shot.from_stick = False
             angle = radians(degrees)
             x, y = shot.direction
             shot.direction = x*cos(angle) - y*sin(angle), x*sin(angle) + y*cos(angle)
@@ -220,7 +240,8 @@ class Editor(QWidget):
             self.canvas.shot = demo()
             self.canvas.image = QImage()
         else:
-            tracker = CueTracker(self.anchor, game_line=self.aim_mode == "game")
+            tracker = CueTracker(self.anchor, game_line=self.aim_mode == "game",
+                                 cue_stick=self.cue_stick.isChecked())
             self.canvas.shot = tracker.shot(self.crop, self.radius_value())
             self.canvas.image = image_from_bgr(self.crop)
         self.refresh()
@@ -255,9 +276,12 @@ class Editor(QWidget):
         elif shot.warning is not None:
             self.source.setText("Red marker · Check target")
         elif not shot.direction:
-            self.source.setText("Waiting for line" if self.aim_mode == "game" else "Waiting for aim")
+            strict = self.aim_mode == "game" and not self.cue_stick.isChecked()
+            self.source.setText("Waiting for line" if strict else "Waiting for aim")
         elif self.manual:
             self.source.setText("Manual aim")
+        elif shot.from_stick:
+            self.source.setText("Cue stick")
         elif not practice and self.aim_mode == "game":
             self.source.setText("Both lines detected" if shot.object_guide else "Game line")
         else:
@@ -355,7 +379,8 @@ class Editor(QWidget):
                                    contacts=self.contacts.value, bounces=self.bounces.value,
                                    rail_response=self.rail.value / 100,
                                    marks=self.marks.isChecked(), numbers=self.numbers.isChecked(),
-                                   mode=self.aim_mode, anchor=self.anchor)
+                                   mode=self.aim_mode, anchor=self.anchor,
+                                   cue_stick=self.cue_stick.isChecked())
             self.overlay.stopped.connect(self.freeze)
             self.overlay.start()
         except Exception as exc:
@@ -427,7 +452,14 @@ def main():
         editor.use_image(frame, (0, 0, 800, 400), "Game line test")
         shot = editor.canvas.shot
         ok = (ok and shot.warning is not None and shot.object_guide is not None
-              and shot.object_guide[1][0] < -.99 and editor.canvas.path[0].target == 0)
+              and not shot.from_stick and shot.object_guide[1][0] < -.99
+              and editor.canvas.path[0].target == 0)
+        frame[:, :625] = (40, 104, 34)
+        editor.use_image(frame, (0, 0, 800, 400), "Cue stick test")
+        shot = editor.canvas.shot
+        ok = ok and shot.from_stick and shot.direction[0] < -.99
+        editor.cue_stick.click()
+        ok = ok and editor.canvas.shot.direction is None
         sys.exit(0 if ok and not editor.grab().isNull() else 1)
     editor.show()
     if len(sys.argv) == 2 and Path(sys.argv[1]).is_file():

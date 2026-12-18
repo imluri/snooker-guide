@@ -21,6 +21,7 @@ class Detection:
     direction: Point | None
     whites: tuple[Point, ...] = ()
     warning: Point | None = None
+    stick: Point | None = None
 
 
 def _centers(frame: np.ndarray, radius: float) -> list[Point]:
@@ -163,8 +164,8 @@ def _shaft_length(frame: np.ndarray, cue: Point, aim: Point, r: float) -> float:
     return max((0.2 * (b - a) for a, b in edges.reshape(-1, 2) if a <= 12), default=0.0)
 
 
-def _shaft_aim(frame: np.ndarray, cue: Point, r: float) -> Point | None:
-    """Recover the aim from a visible stick when the contact disc covers the cue."""
+def _shaft_aim(frame: np.ndarray, cue: Point, r: float, *, attached: bool = False) -> Point | None:
+    """Measure the direction away from a visible shaft behind the cue ball."""
     angles = np.deg2rad(np.arange(360, dtype=np.float32))[:, None]
     dx, dy = np.cos(angles), np.sin(angles)
     depth = np.arange(1.25, 14, 0.25, dtype=np.float32) * r
@@ -187,6 +188,12 @@ def _shaft_aim(frame: np.ndarray, cue: Point, r: float) -> Point | None:
     hits = sides & (contrast > 35) & wood
     support = hits.sum(axis=1)
     support[hits[:, :9].sum(axis=1) < 3] = 0
+    if attached:
+        # A withdrawn stick can swivel while power is being set. Require a
+        # narrow tip by 1.75 radii, allowing a short pale ferrule before wood.
+        tip = (sides[:, :6] & (contrast[:, :6] > 35) & (red[:, :6] > 100)
+               & (red[:, :6] > g[:, :6] + 5))
+        support[~tip[:, :3].any(axis=1) | (tip.sum(axis=1) < 4)] = 0
     peak = support.argmax()
     if support[peak] < 16:
         return None
@@ -286,12 +293,14 @@ def _warning_marker(frame: np.ndarray, cue: Point, aim: Point,
 
 
 def detect(frame: np.ndarray, radius: float | None = None, *,
-           preferred_cue: Point | None = None, game_line: bool = False) -> Detection:
+           preferred_cue: Point | None = None, game_line: bool = False,
+           cue_stick: bool = False) -> Detection:
     """Read a BGR uint8 crop. The default radius suits a pool table 28.5 radii tall.
 
     A missing cue or aim is reported as None. A recent position can break
     ties between visible white discs. It never creates a missing ball.
-    With game_line enabled, only a visible white guide can supply the angle.
+    With game_line enabled, only a visible white guide supplies direction.
+    Enabling cue_stick as well reports a separate shaft angle in stick.
     """
     if frame.ndim != 3 or frame.shape[2] != 3 or frame.dtype != np.uint8:
         raise ValueError("Expected a BGR uint8 frame")
@@ -341,11 +350,13 @@ def detect(frame: np.ndarray, radius: float | None = None, *,
     # The line between two white discs has no intrinsic polarity. The stick
     # extends away from the real ball, on the opposite side from the marker.
     axis = None
+    toward_marker = (None,)
     if len(whites) == 2:
         a, b = whites
         separation = dist(a, b)
         axis = ((b[0] - a[0]) / separation, (b[1] - a[1]) / separation)
         reverse = (-axis[0], -axis[1])
+        toward_marker = (axis, reverse)
         shafts = [_shaft_length(frame, a, axis, r), _shaft_length(frame, b, reverse, r)]
         for i, length in enumerate(shafts):
             if length >= 1.4:
@@ -356,6 +367,18 @@ def detect(frame: np.ndarray, radius: float | None = None, *,
             axis = None
 
     cue = whites[int(np.argmax(scores))]
+    stick = None
+    if game_line and cue_stick and len(whites) <= 2:
+        # Measure the shaft independently at each possible source. A preview
+        # can see wood through the cue during a close shot, but the resulting
+        # angle would point away from the other disc. Reject competing sticks.
+        matches = []
+        for point, toward in zip(whites, toward_marker):
+            aim = _shaft_aim(frame, point, r, attached=True)
+            if aim is not None and (toward is None or dist(aim, toward) <= 0.18):
+                matches.append((point, aim))
+        if len(matches) == 1:
+            cue, stick = matches[0]
     white = (_guide_mask(frame, r) if game_line else
              cv.inRange(frame, (185, 185, 185), (255, 255, 255)))
     for x, y in centers:
@@ -384,7 +407,9 @@ def detect(frame: np.ndarray, radius: float | None = None, *,
             forward = _aim_line(white, point, r, cue, strict=game_line)
             if forward is not None and _shaft_length(frame, point, forward, r) >= 1.4:
                 balls.remove(point)
-                return Detection(point, balls, r, forward, (point, cue))
+                if game_line and cue_stick:
+                    stick = _shaft_aim(frame, point, r, attached=True)
+                return Detection(point, balls, r, forward, (point, cue), stick=stick)
     warning = None
     if len(whites) == 1 and direction is None and not game_line:
         direction = _shaft_aim(frame, cue, r)
@@ -392,7 +417,7 @@ def detect(frame: np.ndarray, radius: float | None = None, *,
         warning = _warning_marker(frame, cue, direction, balls, r)
         if warning is not None:
             balls.remove(warning)
-    return Detection(cue, balls, r, direction, tuple(whites), warning)
+    return Detection(cue, balls, r, direction, tuple(whites), warning, stick)
 
 
 def estimate_radius(frame: np.ndarray, *, tilted: bool = False) -> float:

@@ -2,7 +2,7 @@
 
 Draw a cue line, see where the next ball travels, and follow a combination shot through up to six object balls. Snooker Guide reads a top-down table from your screen or a saved image. It runs locally on Windows.
 
-**[Windows x64 installer](https://github.com/imluri/snooker-guide/releases/download/v0.1.4/SnookerGuide-0.1.4-windows-x64.msi)** · [Portable ZIP](https://github.com/imluri/snooker-guide/releases/latest/download/SnookerGuide-windows-x64.zip) · [Release notes](https://github.com/imluri/snooker-guide/releases) · [Run from source](#run-from-source)
+**[Windows x64 installer](https://github.com/imluri/snooker-guide/releases/download/v0.1.5/SnookerGuide-0.1.5-windows-x64.msi)** · [Portable ZIP](https://github.com/imluri/snooker-guide/releases/latest/download/SnookerGuide-windows-x64.zip) · [Release notes](https://github.com/imluri/snooker-guide/releases) · [Run from source](#run-from-source)
 
 ![The built-in practice table shows a three-ball combination into the top-right pocket.](assets/practice.png)
 
@@ -28,12 +28,14 @@ Choose a mode under **Live aim** before selecting **Capture table**. To switch d
 | Mode | How it aims |
 | --- | --- |
 | **Auto line** (default) | Reads the white line, destination or visible cue stick. If none is clear, the pointer can aim inside the table. Off the table, **Aim held** keeps the last detected aim for up to eight seconds. |
-| **Game line** | Follows the game's white line from the cue. Mouse movement and cue-stick angle cannot steer the guide. If the stroke is too short, hidden or ambiguous, **Waiting for line** appears unless a previous path is still held. |
+| **Game line** | Follows the game's white line. When no line is visible or held, the **Cue stick** switch lets the overlay aim from the stick. The pointer never sets the angle. |
 | **Pointer** | Aims toward the pointer anywhere on the screen, including outside the table. |
 
-In **Game line**, **Both lines** means the game also shows a short white line leaving the first object ball. The overlay extends this second line if it agrees with the predicted direct hit. Otherwise it calculates the outgoing angle from the ball centers. Banks and later hits are still estimates.
+**Cue stick** is on by default in **Game line**. It helps with close shots where the cue and its destination overlap. If the overlay can see a wood-colored shaft close behind the cue ball, it aims away from the stick and displays **Cue stick**. A visible white line takes priority immediately. Switch **Cue stick** off for white-line-only tracking. Dark, very short, obscured or pulled-back shafts may go undetected.
 
-**Using a power bar** — Choose **Game line** and line up the shot. Wait for the drag cursor over the power control. On a top-to-bottom bar, drag down for more power and release to shoot. If the white line fades, **Line held** keeps the entire path for up to 12 seconds while the balls stay still, even if the pointer crosses the felt. A fresh line updates the path immediately. Ball movement, a missing cue or a stalled capture clears the hold.
+**Both lines** means the game also shows a short white line leaving the first object ball. The overlay extends this second line if it agrees with the predicted direct hit. Otherwise it calculates the outgoing angle from the ball centers. Banks and later hits are still estimates.
+
+**Using a power bar** — Choose **Game line** and line up the shot. Wait for the drag cursor over the power control. On a top-to-bottom bar, drag down for more power and release to shoot. If the white line fades, **Line held** keeps the entire path for up to 12 seconds while the balls stay still, even if the stick shifts or the pointer crosses the felt. **Stick held** means a stick-based aim was retained after the shaft disappeared. A fresh white line updates the path immediately. Ball movement, a missing cue or a stalled capture clears the hold.
 
 **If the guide starts at the white destination marker**, press **F8**, hold **Shift** and click the real cue ball, then select **Resume live**. The correction follows that white candidate until the cue leaves its spot. The detector checks for a stick behind the ball, compares the shading and color of the white circles, and uses the previous frame to break ties.
 
@@ -95,7 +97,7 @@ The tests use synthetic scenes. The self-test runs a generated frame through the
 To also build the MSI, extract the [WiX 3.14.1 binaries](https://github.com/wixtoolset/wix3/releases/tag/wix3141rtm) to a separate folder. Point `--wix` at the directory containing `candle.exe` and `light.exe`. Run this after the portable build.
 
 ```powershell
-.\.venv\Scripts\python.exe scripts\installer.py --wix C:\tools\wix314 --version 0.1.4
+.\.venv\Scripts\python.exe scripts\installer.py --wix C:\tools\wix314 --version 0.1.5
 ```
 
 For contributions, keep example images synthetic or use material you have permission to share. Add a regression test for detection or geometry changes. The main modules are [table calibration](snooker_guide/table.py), [vision](snooker_guide/vision.py), [shot geometry](snooker_guide/physics.py) and [screen capture](snooker_guide/capture.py).

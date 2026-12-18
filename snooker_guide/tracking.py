@@ -14,8 +14,10 @@ from .vision import Detection, detect
 class CueTracker:
     """A short history breaks ties. A manual correction lasts until the cue moves."""
 
-    def __init__(self, anchor: Point | None = None, *, game_line: bool = False):
+    def __init__(self, anchor: Point | None = None, *, game_line: bool = False,
+                 cue_stick: bool = False):
         self.game_line = game_line
+        self.cue_stick = game_line and cue_stick
         self.anchor = anchor
         self.preferred = anchor
         self.previous = ()
@@ -23,13 +25,13 @@ class CueTracker:
 
     def shot(self, frame: np.ndarray, radius: float | None) -> Shot:
         shot = Shot.from_detection(frame.shape[1::-1], self.read(frame, radius))
-        if self.game_line and shot.direction is not None:
+        if self.game_line and shot.direction is not None and not shot.from_stick:
             shot.object_guide = object_guide(frame, shot)
         return shot
 
     def read(self, frame: np.ndarray, radius: float | None) -> Detection:
         current = detect(frame, radius, preferred_cue=self.anchor or self.preferred,
-                         game_line=self.game_line)
+                         game_line=self.game_line, cue_stick=self.cue_stick)
         r = current.radius
         whites = current.whites
         if self.anchor is not None:
@@ -48,7 +50,8 @@ class CueTracker:
                             x, y = current.cue
                             length = dist(candidate, current.cue)
                             direction = (x - candidate[0]) / length, (y - candidate[1]) / length
-                    current = replace(current, cue=candidate, direction=direction)
+                    # The shaft observation belonged to the other white disc.
+                    current = replace(current, cue=candidate, direction=direction, stick=None)
             else:
                 self.missed += 1
                 if self.missed >= 3:
@@ -143,12 +146,18 @@ class LiveAim:
         # A retracting shaft can give a slightly different angle once the
         # contact marker vanishes. Keep the more precise marker-backed aim
         # off the table until a fresh marker appears or the lock expires.
-        prefer_lock = (not self.game_line and self.locked is not None
-                       and self.marker_locked and not marker_seen)
+        if self.game_line:
+            # With the white stroke gone, the shaft can retract or shift a
+            # few pixels. It must not overwrite or renew a measured line.
+            prefer_lock = shot.from_stick and self.locked is not None and not self.locked.from_stick
+        else:
+            prefer_lock = self.locked is not None and self.marker_locked and not marker_seen
         if shot.direction is not None and (allow_pointer or not prefer_lock):
             if captured >= self.settle_at and not inferred_marker:
                 self.locked, self.locked_at = shot, captured
                 self.marker_locked = marker_seen
+            if shot.from_stick:
+                return shot, "stick"
             return shot, "game" if self.game_line else "auto"
         if allow_pointer:
             return self._manual(shot, cursor)
@@ -163,7 +172,8 @@ class LiveAim:
 
     @staticmethod
     def _blank(shot: Shot) -> Shot:
-        return replace(shot, direction=None, warning=None, marker=None, object_guide=None)
+        return replace(shot, direction=None, warning=None, marker=None, object_guide=None,
+                       from_stick=False)
 
     @staticmethod
     def _manual(shot: Shot, cursor: Point) -> tuple[Shot, str]:

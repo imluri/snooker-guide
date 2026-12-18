@@ -75,10 +75,11 @@ def snapshot(screen) -> tuple[np.ndarray, dict]:
 class Reader(QThread):
     """Keep only the last result so a slow painter never builds a frame queue."""
 
-    def __init__(self, region: Region, radius: float | None, anchor=None, *, game_line=False):
+    def __init__(self, region: Region, radius: float | None, anchor=None, *,
+                 game_line=False, cue_stick=False):
         super().__init__()
         self.region, self.radius = region, radius
-        self.tracker = CueTracker(anchor, game_line=game_line)
+        self.tracker = CueTracker(anchor, game_line=game_line, cue_stick=cue_stick)
         self.latest = None
         self.error = ""
 
@@ -102,7 +103,7 @@ class Overlay(QWidget):
     def __init__(self, screen, region: Region, radius: float | None, *,
                  contacts: int, bounces: int, marks: bool, numbers: bool,
                  mode: Literal["auto", "game", "pointer"],
-                 anchor=None, rail_response: float = 1.0):
+                 anchor=None, rail_response: float = 1.0, cue_stick: bool = True):
         flags = Qt.WindowType
         super().__init__(None, flags.Tool | flags.FramelessWindowHint |
                          flags.WindowStaysOnTopHint | flags.WindowTransparentForInput |
@@ -115,7 +116,7 @@ class Overlay(QWidget):
         self.contacts, self.bounces = contacts, bounces
         self.rail_response = rail_response
         self.marks, self.numbers, self.mode = marks, numbers, mode
-        self.reader = Reader(region, radius, anchor, game_line=mode == "game")
+        self.reader = Reader(region, radius, anchor, game_line=mode == "game", cue_stick=cue_stick)
         self.aim = LiveAim(game_line=mode == "game")
         self.reader.finished.connect(self.stopped)
         self.timer = QTimer(self)
@@ -173,9 +174,12 @@ class Overlay(QWidget):
                 status = {
                     "auto": "Red marker" if shot.warning is not None else "Aim locked",
                     "game": "Game line" if shot.object_guide is None else "Both lines",
-                    "held": "Line held" if self.mode == "game" else "Aim held",
+                    "stick": "Cue stick",
+                    "held": ("Stick held" if shot.from_stick else
+                             "Line held" if self.mode == "game" else "Aim held"),
                     "pointer": "Pointer aim",
-                    "waiting": "Waiting for line" if self.mode == "game" else "Waiting for aim",
+                    "waiting": ("Waiting for line" if self.mode == "game"
+                                and not self.reader.tracker.cue_stick else "Waiting for aim"),
                 }[source]
                 if self.mode == "game" and shot.warning is not None:
                     status = "Red marker" if source == "game" else "Red marker held"
