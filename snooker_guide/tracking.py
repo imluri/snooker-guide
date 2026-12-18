@@ -5,6 +5,7 @@ from math import dist
 
 import numpy as np
 
+from .game_line import object_guide
 from .model import Shot
 from .physics import Point
 from .vision import Detection, detect
@@ -13,14 +14,22 @@ from .vision import Detection, detect
 class CueTracker:
     """A short history breaks ties. A manual correction lasts until the cue moves."""
 
-    def __init__(self, anchor: Point | None = None):
+    def __init__(self, anchor: Point | None = None, *, game_line: bool = False):
+        self.game_line = game_line
         self.anchor = anchor
         self.preferred = anchor
         self.previous = ()
         self.missed = 0
 
+    def shot(self, frame: np.ndarray, radius: float | None) -> Shot:
+        shot = Shot.from_detection(frame.shape[1::-1], self.read(frame, radius))
+        if self.game_line and shot.direction is not None:
+            shot.object_guide = object_guide(frame, shot)
+        return shot
+
     def read(self, frame: np.ndarray, radius: float | None) -> Detection:
-        current = detect(frame, radius, preferred_cue=self.anchor or self.preferred)
+        current = detect(frame, radius, preferred_cue=self.anchor or self.preferred,
+                         game_line=self.game_line)
         r = current.radius
         whites = current.whites
         if self.anchor is not None:
@@ -31,9 +40,14 @@ class CueTracker:
                 if candidate != current.cue:
                     direction = None
                     if len(whites) == 2 and current.direction is not None:
-                        x, y = current.cue
-                        length = dist(candidate, current.cue)
-                        direction = (x - candidate[0]) / length, (y - candidate[1]) / length
+                        if self.game_line:
+                            # Correct polarity without replacing the measured line angle.
+                            dx, dy = current.direction
+                            direction = -dx, -dy
+                        else:
+                            x, y = current.cue
+                            length = dist(candidate, current.cue)
+                            direction = (x - candidate[0]) / length, (y - candidate[1]) / length
                     current = replace(current, cue=candidate, direction=direction)
             else:
                 self.missed += 1
@@ -65,10 +79,12 @@ class LiveAim:
     """Choose a live direction without following the cursor onto the power bar."""
 
     HOLD_SECONDS = 8.0
+    GAME_LINE_HOLD_SECONDS = 12.0
     MAX_FRAME_AGE = 0.75
     SETTLE_SECONDS = 0.2
 
-    def __init__(self):
+    def __init__(self, *, game_line: bool = False):
+        self.game_line = game_line
         self.reference: Shot | None = None
         self.locked: Shot | None = None
         self.marker_locked = False
@@ -81,21 +97,23 @@ class LiveAim:
         The same capture can be painted multiple times. Never extend a lock
         using a repaint, an inferred direction, or a manual cursor position.
         """
+        pointer = pointer and not self.game_line
         if pointer or shot.cue is None or now - captured > self.MAX_FRAME_AGE:
             self.reference = self.locked = None
             self.settle_at = 0.0
             if shot.cue is None:
                 # A lone white marker can outlast the cue for a few frames.
                 self.settle_at = captured + self.SETTLE_SECONDS
-                return replace(shot, direction=None, warning=None, marker=None), "missing"
+                return self._blank(shot), "missing"
             if pointer:
                 return self._manual(shot, cursor)
-            return replace(shot, direction=None, warning=None, marker=None), "waiting"
+            return self._blank(shot), "waiting"
 
-        if now - self.locked_at > self.HOLD_SECONDS:
+        hold = self.GAME_LINE_HOLD_SECONDS if self.game_line else self.HOLD_SECONDS
+        if now - self.locked_at > hold:
             self.locked = None
         width, height = shot.size
-        on_table = 0 <= cursor[0] < width and 0 <= cursor[1] < height
+        allow_pointer = not self.game_line and 0 <= cursor[0] < width and 0 <= cursor[1] < height
         marker_seen = shot.marker is not None or shot.warning is not None
 
         # A red contact preview can briefly be classified as a physical ball
@@ -120,23 +138,32 @@ class LiveAim:
             # during the shot. Wait for the new layout to settle.
             self.settle_at = captured + self.SETTLE_SECONDS
 
-        if captured < self.settle_at and not on_table:
-            return replace(shot, direction=None, warning=None, marker=None), "waiting"
+        if captured < self.settle_at and not allow_pointer:
+            return self._blank(shot), "waiting"
         # A retracting shaft can give a slightly different angle once the
         # contact marker vanishes. Keep the more precise marker-backed aim
         # off the table until a fresh marker appears or the lock expires.
-        prefer_lock = self.locked is not None and self.marker_locked and not marker_seen
-        if shot.direction is not None and (on_table or not prefer_lock):
+        prefer_lock = (not self.game_line and self.locked is not None
+                       and self.marker_locked and not marker_seen)
+        if shot.direction is not None and (allow_pointer or not prefer_lock):
             if captured >= self.settle_at and not inferred_marker:
                 self.locked, self.locked_at = shot, captured
                 self.marker_locked = marker_seen
-            return shot, "auto"
-        if on_table:
+            return shot, "game" if self.game_line else "auto"
+        if allow_pointer:
             return self._manual(shot, cursor)
         if self.locked is not None:
+            if self.game_line:
+                # Hold the whole measured path. Small center shifts as the line
+                # fades otherwise move a shallow bank or change a thin cut.
+                return replace(self.locked), "held"
             return replace(shot, direction=self.locked.direction, warning=self.locked.warning,
                            marker=self.locked.marker), "held"
         return shot, "waiting"
+
+    @staticmethod
+    def _blank(shot: Shot) -> Shot:
+        return replace(shot, direction=None, warning=None, marker=None, object_guide=None)
 
     @staticmethod
     def _manual(shot: Shot, cursor: Point) -> tuple[Shot, str]:

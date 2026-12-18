@@ -77,11 +77,26 @@ def _centers(frame: np.ndarray, radius: float) -> list[Point]:
     return [((x + 0.5) / scale - 0.5, (y + 0.5) / scale - 0.5) for x, y in found]
 
 
-def _aim_line(white: np.ndarray, cue: Point, r: float, marker: Point | None = None) -> Point | None:
+def _guide_mask(frame: np.ndarray, r: float) -> np.ndarray:
+    """Keep the neutral stroke and reject pale wood and colored highlights."""
+    b, g, red = cv.split(frame)
+    low = cv.min(b, cv.min(g, red))
+    high = cv.max(b, cv.max(g, red))
+    # A thin stroke blends with the cloth as the table gets smaller.
+    threshold = 155 if r < 10 else 210 if r < 14 else 225
+    mask = cv.inRange(low, threshold, 255)
+    mask[high - low > 12] = 0
+    return mask
+
+
+def _aim_line(white: np.ndarray, cue: Point, r: float, marker: Point | None = None,
+              *, strict: bool = False) -> Point | None:
     """Fit a thin white segment starting just outside the cue ball."""
-    best_length = 1.4 * r
+    best_length = 0.45 * r if strict and marker is not None else 1.4 * r
     direction = None
-    contours, _ = cv.findContours(white, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE)
+    # On a short visible stroke the intermediate edge pixels matter for angle.
+    contour_mode = cv.CHAIN_APPROX_NONE if strict else cv.CHAIN_APPROX_SIMPLE
+    contours, _ = cv.findContours(white, cv.RETR_EXTERNAL, contour_mode)
     for contour in contours:
         _, _, w, h = cv.boundingRect(contour)
         if w + h < best_length:
@@ -90,12 +105,16 @@ def _aim_line(white: np.ndarray, cue: Point, r: float, marker: Point | None = No
         width, length = sorted(sides)
         if length <= best_length or width > max(4, 0.42 * r):
             continue
+        if strict and (width > max(3, 0.30 * r) or length < max(5, 2.5 * width)):
+            continue
         vx, vy, _, _ = cv.fitLine(contour, cv.DIST_L2, 0, 0.01, 0.01).ravel().tolist()
         dx, dy = x - cue[0], y - cue[1]
         along = vx * dx + vy * dy
         gap = abs(along) - length / 2
         offset = vx * dy - vy * dx
         if not 0.75 * r < gap < 2.6 * r:
+            continue
+        if strict and gap > (1.65 if marker is not None else 1.4) * r + 1:
             continue
         if marker is not None:
             # At a tilted rail both white centers can be displaced equally
@@ -104,14 +123,19 @@ def _aim_line(white: np.ndarray, cue: Point, r: float, marker: Point | None = No
             far = vx * mx + vy * my
             far_gap = abs(far) - length / 2
             far_offset = vx * my - vy * mx
+            if strict and far_gap > 1.65 * r + 1:
+                continue
             if (along * far >= 0 or not 0.75 * r < far_gap < 2 * r or gap > 2 * r
                     or max(abs(offset), abs(far_offset)) > 0.8 * r
                     or abs(offset - far_offset) > 0.35 * r):
                 continue
         elif abs(offset) > 0.45 * r:
             continue
+        if strict and direction is not None:
+            return None  # More than one plausible stroke at the cue.
         direction = (vx, vy) if along > 0 else (-vx, -vy)
-        best_length = length
+        if not strict:
+            best_length = length
     return direction
 
 
@@ -262,11 +286,12 @@ def _warning_marker(frame: np.ndarray, cue: Point, aim: Point,
 
 
 def detect(frame: np.ndarray, radius: float | None = None, *,
-           preferred_cue: Point | None = None) -> Detection:
+           preferred_cue: Point | None = None, game_line: bool = False) -> Detection:
     """Read a BGR uint8 crop. The default radius suits a pool table 28.5 radii tall.
 
     A missing cue or aim is reported as None. A recent position can break
     ties between visible white discs. It never creates a missing ball.
+    With game_line enabled, only a visible white guide can supply the angle.
     """
     if frame.ndim != 3 or frame.shape[2] != 3 or frame.dtype != np.uint8:
         raise ValueError("Expected a BGR uint8 frame")
@@ -331,18 +356,19 @@ def detect(frame: np.ndarray, radius: float | None = None, *,
             axis = None
 
     cue = whites[int(np.argmax(scores))]
-    white = cv.inRange(frame, (185, 185, 185), (255, 255, 255))
+    white = (_guide_mask(frame, r) if game_line else
+             cv.inRange(frame, (185, 185, 185), (255, 255, 255)))
     for x, y in centers:
         cv.circle(white, (round(x), round(y)), round(1.15 * r), 0, -1)
     marker = None
-    if len(whites) == 2 and axis is None:
+    if len(whites) == 2 and (axis is None or game_line):
         marker = b if cue == a else a
         if separation > 4.8 * r:
             # Mask elliptical rims that can merge with an offset line.
             for x, y in whites:
                 cv.circle(white, (round(x), round(y)), round(1.52 * r), 0, -1)
-    direction = _aim_line(white, cue, r, marker)
-    if axis is not None:
+    direction = _aim_line(white, cue, r, marker, strict=game_line)
+    if axis is not None and not game_line:
         mx, my = b if cue == a else a
         # A bank's projected line can end several pixels off center. When the
         # stick confirms polarity, use the two visible centers at a cushion.
@@ -355,12 +381,12 @@ def detect(frame: np.ndarray, radius: float | None = None, *,
         for point in balls:
             if not _placement_icon(frame, point, r):
                 continue
-            forward = _aim_line(white, point, r, cue)
+            forward = _aim_line(white, point, r, cue, strict=game_line)
             if forward is not None and _shaft_length(frame, point, forward, r) >= 1.4:
                 balls.remove(point)
                 return Detection(point, balls, r, forward, (point, cue))
     warning = None
-    if len(whites) == 1 and direction is None:
+    if len(whites) == 1 and direction is None and not game_line:
         direction = _shaft_aim(frame, cue, r)
     if len(whites) == 1 and direction is not None:
         warning = _warning_marker(frame, cue, direction, balls, r)

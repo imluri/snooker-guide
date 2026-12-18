@@ -16,12 +16,13 @@ from PySide6.QtWidgets import (
 from . import __version__
 from .capture import Overlay, Region, snapshot
 from .corners import auto_corners, tilted_pool
-from .model import Shot, demo
+from .model import demo
 from .paint import COLORS, icon, image_from_bgr
 from .projection import TableView
 from .selection import Selection
 from .table import find_table
-from .vision import detect, estimate_radius
+from .tracking import CueTracker, LiveAim
+from .vision import estimate_radius
 from .widgets import STYLE, Canvas, Stepper, Toggle, button, label, panel, row, rule
 
 
@@ -38,6 +39,7 @@ class Editor(QWidget):
         self.quad = self.anchor = None
         self.overlay = self.region = self.display = None
         self.mode = "Practice table"
+        self.aim_mode = "auto"
         self.manual = False
         self.estimate = None
         self._build()
@@ -113,21 +115,23 @@ class Editor(QWidget):
         settings.addStretch()
         settings.addWidget(rule())
         settings.addWidget(label("LIVE AIM", "caption"))
-        self.auto_line = button("Auto line", self.aim_help, style="choice")
-        self.pointer = button("Pointer", self.aim_help, style="choice")
+        self.auto_line = button("Auto line", style="choice",
+                                tip="Follow the line or cue stick, with pointer aim on the table.")
+        self.game_line = button("Game line", style="choice",
+                                tip="Follow the game's white line and extend its target guide when visible.")
+        self.pointer = button("Pointer", style="choice",
+                              tip="Aim at the mouse, including outside the table.")
         group = QButtonGroup(self)
-        for choice in (self.auto_line, self.pointer):
+        for choice in (self.auto_line, self.game_line, self.pointer):
             choice.setCheckable(True)
             group.addButton(choice)
-        self.auto_line.setChecked(True)
-        choices = row(settings, self.auto_line, self.pointer)
-        choices.setStretch(0, 1)
-        choices.setStretch(1, 1)
+        row(settings, self.auto_line, self.game_line, self.pointer, gap=4)
         self.hint = label("", "sub")
         self.hint.setWordWrap(True)
         self.hint.setMinimumHeight(38)
         settings.addWidget(self.hint)
-        self.aim_help()
+        group.buttonToggled.connect(self.change_aim_mode)
+        self.auto_line.setChecked(True)
         settings.addStretch()
         settings.addWidget(rule())
         settings.addWidget(label("SHOT PATH", "caption"))
@@ -150,10 +154,22 @@ class Editor(QWidget):
         self.rail.changed.connect(self.refresh)
         self.radius.changed.connect(self.reset)
 
-    def aim_help(self):
-        self.hint.setText("Follow the line or stick. Hold aim over off-table controls."
-                          if self.auto_line.isChecked() else
-                          "Always aim from the cue ball toward the pointer on screen.")
+    def change_aim_mode(self, choice, checked):
+        if not checked:
+            return
+        was_game = self.aim_mode == "game"
+        if choice is self.game_line:
+            self.aim_mode = "game"
+            self.hint.setText("Follow the game’s white line. Hold for up to "
+                              f"{LiveAim.GAME_LINE_HOLD_SECONDS:g} s when it fades.")
+        elif choice is self.auto_line:
+            self.aim_mode = "auto"
+            self.hint.setText("Follow the line or stick. Hold aim over off-table controls.")
+        else:
+            self.aim_mode = "pointer"
+            self.hint.setText("Always aim from the cue ball toward the pointer on screen.")
+        if self.crop is not None and not self.manual and was_game != (self.aim_mode == "game"):
+            self.read_frame()
 
     def auto_radius(self):
         self.estimate = None
@@ -188,7 +204,7 @@ class Editor(QWidget):
     def nudge(self, degrees):
         shot = self.canvas.shot
         if shot.direction is not None:
-            shot.warning = shot.marker = None
+            shot.warning = shot.marker = shot.object_guide = None
             angle = radians(degrees)
             x, y = shot.direction
             shot.direction = x*cos(angle) - y*sin(angle), x*sin(angle) + y*cos(angle)
@@ -197,12 +213,15 @@ class Editor(QWidget):
     def reset(self):
         self.manual = False
         self.anchor = None
+        self.read_frame()
+
+    def read_frame(self):
         if self.crop is None:
             self.canvas.shot = demo()
             self.canvas.image = QImage()
         else:
-            result = detect(self.crop, self.radius_value())
-            self.canvas.shot = Shot.from_detection(self.crop.shape[1::-1], result)
+            tracker = CueTracker(self.anchor, game_line=self.aim_mode == "game")
+            self.canvas.shot = tracker.shot(self.crop, self.radius_value())
             self.canvas.image = image_from_bgr(self.crop)
         self.refresh()
 
@@ -236,9 +255,11 @@ class Editor(QWidget):
         elif shot.warning is not None:
             self.source.setText("Red marker · Check target")
         elif not shot.direction:
-            self.source.setText("Waiting for aim")
+            self.source.setText("Waiting for line" if self.aim_mode == "game" else "Waiting for aim")
         elif self.manual:
             self.source.setText("Manual aim")
+        elif not practice and self.aim_mode == "game":
+            self.source.setText("Both lines detected" if shot.object_guide else "Game line")
         else:
             self.source.setText("Sample shot" if practice else "Aim detected")
         board.update()
@@ -334,7 +355,7 @@ class Editor(QWidget):
                                    contacts=self.contacts.value, bounces=self.bounces.value,
                                    rail_response=self.rail.value / 100,
                                    marks=self.marks.isChecked(), numbers=self.numbers.isChecked(),
-                                   pointer=self.pointer.isChecked(), anchor=self.anchor)
+                                   mode=self.aim_mode, anchor=self.anchor)
             self.overlay.stopped.connect(self.freeze)
             self.overlay.start()
         except Exception as exc:
@@ -401,6 +422,12 @@ def main():
         editor.use_image(frame, (0, 0, 800, 400), "Marker test")
         ok = (ok and editor.canvas.shot.warning is not None
               and len(editor.canvas.shot.balls) == 1 and editor.canvas.path[0].target == 0)
+        cv2.line(frame, (284, 200), (200, 200), (250, 250, 250), 2)
+        editor.game_line.click()
+        editor.use_image(frame, (0, 0, 800, 400), "Game line test")
+        shot = editor.canvas.shot
+        ok = (ok and shot.warning is not None and shot.object_guide is not None
+              and shot.object_guide[1][0] < -.99 and editor.canvas.path[0].target == 0)
         sys.exit(0 if ok and not editor.grab().isNull() else 1)
     editor.show()
     if len(sys.argv) == 2 and Path(sys.argv[1]).is_file():

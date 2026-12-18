@@ -2,7 +2,7 @@
 
 Draw a cue line, see where the next ball travels, and follow a combination shot through up to six object balls. Snooker Guide reads a top-down table from your screen or a saved image. It runs locally on Windows.
 
-**[Windows x64 installer](https://github.com/imluri/snooker-guide/releases/download/v0.1.3/SnookerGuide-0.1.3-windows-x64.msi)** · [Portable ZIP](https://github.com/imluri/snooker-guide/releases/latest/download/SnookerGuide-windows-x64.zip) · [Release notes](https://github.com/imluri/snooker-guide/releases) · [Run from source](#run-from-source)
+**[Windows x64 installer](https://github.com/imluri/snooker-guide/releases/download/v0.1.4/SnookerGuide-0.1.4-windows-x64.msi)** · [Portable ZIP](https://github.com/imluri/snooker-guide/releases/latest/download/SnookerGuide-windows-x64.zip) · [Release notes](https://github.com/imluri/snooker-guide/releases) · [Run from source](#run-from-source)
 
 ![The built-in practice table shows a three-ball combination into the top-right pocket.](assets/practice.png)
 
@@ -21,9 +21,19 @@ The practice table opens with a three-ball shot. Drag across the felt to change 
 3. Press **Enter** to start the click-through overlay. For a single still in the editor, press **Space**. **Esc** cancels.
 4. Press **F8** to stop live capture and inspect the last frame. **Resume live** reuses the area and guide settings. Capture again if the table moves or changes size.
 
-**Auto line** follows the white aim line. When the cue and destination overlap, the guide can also read a visible wood-colored cue stick. If neither is clear, **Pointer aim** follows your pointer only inside the table. Select **Pointer** to aim with the pointer everywhere, including outside the table. The overlay does not move the pointer or take shots.
+### Choose a live aim mode
 
-**Using a power bar** works best in **Auto line**. Aim first, then move onto the power control and wait for the game to show its drag cursor before pulling. If the destination fades, **Aim held** keeps the last detected direction for up to eight seconds while the balls stay still. A new visible destination updates the guide. If the game itself turns the white line, the overlay follows it.
+Choose a mode under **Live aim** before selecting **Capture table**. To switch during play, press **F8**, choose a mode and select **Resume live**. The overlay never moves the pointer or takes a shot.
+
+| Mode | How it aims |
+| --- | --- |
+| **Auto line** (default) | Reads the white line, destination or visible cue stick. If none is clear, the pointer can aim inside the table. Off the table, **Aim held** keeps the last detected aim for up to eight seconds. |
+| **Game line** | Follows the game's white line from the cue. Mouse movement and cue-stick angle cannot steer the guide. If the stroke is too short, hidden or ambiguous, **Waiting for line** appears unless a previous path is still held. |
+| **Pointer** | Aims toward the pointer anywhere on the screen, including outside the table. |
+
+In **Game line**, **Both lines** means the game also shows a short white line leaving the first object ball. The overlay extends this second line if it agrees with the predicted direct hit. Otherwise it calculates the outgoing angle from the ball centers. Banks and later hits are still estimates.
+
+**Using a power bar** — Choose **Game line** and line up the shot. Wait for the drag cursor over the power control. On a top-to-bottom bar, drag down for more power and release to shoot. If the white line fades, **Line held** keeps the entire path for up to 12 seconds while the balls stay still, even if the pointer crosses the felt. A fresh line updates the path immediately. Ball movement, a missing cue or a stalled capture clears the hold.
 
 **If the guide starts at the white destination marker**, press **F8**, hold **Shift** and click the real cue ball, then select **Resume live**. The correction follows that white candidate until the cue leaves its spot. The detector checks for a stick behind the ball, compares the shading and color of the white circles, and uses the previous frame to break ties.
 
@@ -85,7 +95,7 @@ The tests use synthetic scenes. The self-test runs a generated frame through the
 To also build the MSI, extract the [WiX 3.14.1 binaries](https://github.com/wixtoolset/wix3/releases/tag/wix3141rtm) to a separate folder. Point `--wix` at the directory containing `candle.exe` and `light.exe`. Run this after the portable build.
 
 ```powershell
-.\.venv\Scripts\python.exe scripts\installer.py --wix C:\tools\wix314 --version 0.1.3
+.\.venv\Scripts\python.exe scripts\installer.py --wix C:\tools\wix314 --version 0.1.4
 ```
 
 For contributions, keep example images synthetic or use material you have permission to share. Add a regression test for detection or geometry changes. The main modules are [table calibration](snooker_guide/table.py), [vision](snooker_guide/vision.py), [shot geometry](snooker_guide/physics.py) and [screen capture](snooker_guide/capture.py).

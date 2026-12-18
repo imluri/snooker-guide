@@ -1,11 +1,12 @@
 """Top-down, equal-radius billiard geometry in screen pixels (y increases down)."""
 
 from dataclasses import dataclass
-from math import hypot, inf, isfinite, sqrt
+from math import dist, hypot, inf, isfinite, sqrt
 from typing import Literal
 
 Point = tuple[float, float]
 Bounds = tuple[float, float, float, float]
+GUIDE_ALIGNMENT = 0.98  # Allow about 11 degrees of center-detection error.
 
 
 @dataclass(frozen=True)
@@ -85,6 +86,7 @@ def trace(
     *,
     rail_response: float = 1.0,
     preview: Point | None = None,
+    object_guide: tuple[Point, Point] | None = None,
 ) -> list[Segment]:
     """Follow the transferred shot from the cue through successive object balls.
 
@@ -98,6 +100,8 @@ def trace(
     At each cushion, rail_response (0, 1] scales the reflected normal component
     relative to the tangential one. The default gives a mirror reflection.
     A visible cue preview can disambiguate a near tangent on the first ray.
+    An object guide (center, outgoing vector) can refine the first direct hit
+    only when both its target and direction agree with the collision.
     This is a guide, ignoring secondary motion, power, friction, spin and jaws.
     """
     left, top, right, bottom = bounds
@@ -143,6 +147,14 @@ def trace(
             if not length:
                 break
             dx, dy = vx / length, vy / length
+            if stage == 0 and bounces == 0 and object_guide is not None:
+                center, (gx, gy) = object_guide
+                speed = hypot(gx, gy)
+                if (dist(center, balls[target]) <= 0.35 * radius
+                        and speed > 0 and isfinite(speed)
+                        and gx * dx + gy * dy >= GUIDE_ALIGNMENT * speed
+                        and gx * direction[0] + gy * direction[1] > 0):
+                    dx, dy = gx / speed, gy / speed
             stage += 1
         elif _pocket(end, vertical, box, radius):
             path.append(Segment(start, end, stage, "pocket"))

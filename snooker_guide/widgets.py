@@ -34,7 +34,7 @@ QPushButton#primary:disabled { background: #315148; border-color: #315148; color
 QPushButton#plain { border: 1px solid transparent; background: transparent; color: #b0c1cc; padding: 5px 8px; }
 QPushButton#plain:hover { background: #21303c; color: white; }
 QPushButton#small { padding: 0; min-height: 0; border-radius: 6px; }
-QPushButton#choice { font-size: 13px; padding: 5px 9px; }
+QPushButton#choice { font-size: 13px; padding: 5px 4px; }
 QPushButton#choice:checked { color: #76ffcf; border-color: #308c72; background: #143831; }
 QPushButton#switch { background: #354450; border: 0; border-radius: 10px; padding: 0; }
 QPushButton#switch:checked { background: #61efba; }
@@ -49,13 +49,14 @@ def label(text, style=""):
     return item
 
 
-def button(text, slot, glyph=None, style="", tip=""):
+def button(text, slot=None, glyph=None, style="", tip=""):
     item = QPushButton(text)
     item.setObjectName(style)
     if glyph:
         item.setIcon(icon(glyph, "#0a2924" if style == "primary" else "#ccdce7"))
         item.setIconSize(QSize(17, 17))
-    item.clicked.connect(slot)
+    if slot is not None:
+        item.clicked.connect(slot)
     item.setCursor(Qt.CursorShape.PointingHandCursor)
     item.setToolTip(tip)
     return item

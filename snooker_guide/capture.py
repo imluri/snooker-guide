@@ -5,6 +5,7 @@ import sys
 from ctypes import wintypes
 from dataclasses import dataclass
 from time import monotonic
+from typing import Literal
 
 import cv2
 import numpy as np
@@ -13,7 +14,6 @@ from PySide6.QtCore import QPointF, QRectF, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QColor, QCursor, QPainter
 from PySide6.QtWidgets import QWidget
 
-from .model import Shot
 from .paint import CENTER, MINT, WARNING, guides
 from .projection import Box, TableView, rectangle
 from .tracking import CueTracker, LiveAim
@@ -75,10 +75,10 @@ def snapshot(screen) -> tuple[np.ndarray, dict]:
 class Reader(QThread):
     """Keep only the last result so a slow painter never builds a frame queue."""
 
-    def __init__(self, region: Region, radius: float | None, anchor=None):
+    def __init__(self, region: Region, radius: float | None, anchor=None, *, game_line=False):
         super().__init__()
         self.region, self.radius = region, radius
-        self.tracker = CueTracker(anchor)
+        self.tracker = CueTracker(anchor, game_line=game_line)
         self.latest = None
         self.error = ""
 
@@ -89,8 +89,7 @@ class Reader(QThread):
                     start = monotonic()
                     crop = grab(camera, self.region.box)
                     frame = self.region.view.rectify(crop)
-                    result = self.tracker.read(frame, self.radius)
-                    shot = Shot.from_detection(frame.shape[1::-1], result)
+                    shot = self.tracker.shot(frame, self.radius)
                     self.latest = (frame, shot, start)
                     self.msleep(max(1, round(1000 * (start + 1/24 - monotonic()))))
         except Exception as exc:
@@ -101,7 +100,8 @@ class Overlay(QWidget):
     stopped = Signal()
 
     def __init__(self, screen, region: Region, radius: float | None, *,
-                 contacts: int, bounces: int, marks: bool, numbers: bool, pointer: bool,
+                 contacts: int, bounces: int, marks: bool, numbers: bool,
+                 mode: Literal["auto", "game", "pointer"],
                  anchor=None, rail_response: float = 1.0):
         flags = Qt.WindowType
         super().__init__(None, flags.Tool | flags.FramelessWindowHint |
@@ -114,9 +114,9 @@ class Overlay(QWidget):
         self.region = region
         self.contacts, self.bounces = contacts, bounces
         self.rail_response = rail_response
-        self.marks, self.numbers, self.pointer = marks, numbers, pointer
-        self.reader = Reader(region, radius, anchor)
-        self.aim = LiveAim()
+        self.marks, self.numbers, self.mode = marks, numbers, mode
+        self.reader = Reader(region, radius, anchor, game_line=mode == "game")
+        self.aim = LiveAim(game_line=mode == "game")
         self.reader.finished.connect(self.stopped)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.update)
@@ -162,18 +162,23 @@ class Overlay(QWidget):
         result = self.reader.latest
         if result:
             frame, original, captured = result
-            point = QPointF(self.mapFromGlobal(QCursor.pos()))
+            cursor = (0, 0)
+            if self.mode != "game":
+                cursor = self.region.table_point(QPointF(self.mapFromGlobal(QCursor.pos())))
             shot, source = self.aim.resolve(
-                original, self.region.table_point(point), pointer=self.pointer,
+                original, cursor, pointer=self.mode == "pointer",
                 captured=captured, now=monotonic(),
             )
             if shot.cue:
                 status = {
                     "auto": "Red marker" if shot.warning is not None else "Aim locked",
-                    "held": "Aim held",
+                    "game": "Game line" if shot.object_guide is None else "Both lines",
+                    "held": "Line held" if self.mode == "game" else "Aim held",
                     "pointer": "Pointer aim",
-                    "waiting": "Waiting for aim",
+                    "waiting": "Waiting for line" if self.mode == "game" else "Waiting for aim",
                 }[source]
+                if self.mode == "game" and shot.warning is not None:
+                    status = "Red marker" if source == "game" else "Red marker held"
                 status += f"    {len(shot.balls)} objects"
             self.current = frame, shot, source == "pointer"
             p.save()
